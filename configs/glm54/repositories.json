@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "legacy": [
+    ".",
+    "3rdparty/HybridInfer",
+    "3rdparty/HybridRSI",
+    "3rdparty/megakernel",
+    "3rdparty/tpot41",
+    "3rdparty/megakernel/3rdparty/catlass",
+    "3rdparty/megakernel/3rdparty/catlass_a5"
+  ],
+  "repositories": [
+    {
+      "path": ".",
+      "role": "project"
+    },
+    {
+      "path": "3rdparty/HybridInfer",
+      "role": "engine"
+    },
+    {
+      "path": "3rdparty/HybridRSI",
+      "role": "engine"
+    },
+    {
+      "path": "3rdparty/megakernel",
+      "role": "engine"
+    },
+    {
+      "path": "3rdparty/tpot41",
+      "role": "engine"
+    },
+    {
+      "path": "3rdparty/megakernel/3rdparty/catlass",
+      "role": "engine"
+    },
+    {
+      "path": "3rdparty/megakernel/3rdparty/catlass_a5",
+      "role": "engine"
+    },
+    {
+      "path": "3rdparty/npu-pool-monitor",
+      "role": "tool",
+      "readonly": true
+    }
+  ]
+}

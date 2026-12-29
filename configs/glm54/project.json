@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "model": "glm54",
+  "backend": "megakernel_target",
+  "architecture": "glm54",
+  "weights": "local:resolve-before-use",
+  "quantization": "w4a4",
+  "kv": "fp8",
+  "speculation": "mtp7",
+  "topology": "tp8-dp1-ep8",
+  "hardware": "A5",
+  "abi": "local:resolve-before-use",
+  "contract": "c1-1k",
+  "project": "glm54",
+  "adapter": "adapters.glm54.project:Project",
+  "reference": "vllm_ascend",
+  "diagnostic_backend": "vllm_ascend_model",
+  "workload": "workload.json",
+  "resources": {
+    "arch": "A5",
+    "cards": 8
+  },
+  "gates": {
+    "primary": "tpot_ms",
+    "goal_ratio": 0.5,
+    "ttft_limit": 1.1,
+    "pairs": 3,
+    "weight_copies": 0,
+    "sessions_per_rank": 1
+  },
+  "budget": {
+    "limit_seconds": 172800,
+    "final_reserve": 28800
+  },
+  "auto_onboarding": "unverified"
+}

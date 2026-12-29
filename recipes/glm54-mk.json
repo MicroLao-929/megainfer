@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "status": "unverified",
+  "target": "megakernel_target",
+  "requires": [
+    "native_reference",
+    "weights",
+    "container",
+    "trusted_project",
+    "approved_budget"
+  ],
+  "steps": [
+    "reference",
+    "select",
+    "direct",
+    "adapt",
+    "qualify",
+    "seal",
+    "handoff"
+  ],
+  "checks": [
+    "token_ids",
+    "one_target_session",
+    "shared_physical_weights",
+    "same_lease",
+    "cold_restore"
+  ],
+  "failure_codes": [
+    "missing_capability",
+    "identity_mismatch",
+    "budget_exhausted",
+    "incomplete_evidence"
+  ]
+}

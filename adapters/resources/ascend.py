@@ -1,0 +1,143 @@
+"""Single-writer accounting. The machine pool remains the only device dispatcher."""
+from __future__ import annotations
+import contextlib
+import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import tempfile
+import time
+
+CAP=48*3600
+RESERVE_SECONDS=180
+
+
+
+import hashlib
+import urllib.request
+from hybridrsi.scheduler.dispatch import Dispatch
+from hybridrsi.store import Blocked, Exhausted, atomic, event, exclusive, get
+from hybridrsi.scheduler.ledger import charge
+
+class Pool(Dispatch):
+    """Read receipts by reservation/attempt/lease. Never write the pool database."""
+    def __init__(self,home,cfg):
+        self.home=Path(home)
+        self.cfg=cfg
+        self.client=Path(cfg["pool"])
+        self.deployment=self.client.resolve().parents[1]
+        self.state=Path(cfg.get("pool_state") or os.environ.get("NPU_POOL_STATE_DIR") or self.deployment/".npu-pool").resolve()
+        self.db=self.state/"observations.sqlite3"
+        self.project=cfg["project"]
+        self.ledger_prefix=cfg["campaign"]+"-"
+        namespace=cfg.get("submission_namespace","")
+        if namespace and not re.fullmatch("[a-z0-9][a-z0-9-]{0,15}",namespace):
+            raise ValueError("invalid submission namespace")
+        # Namespace affects submissions only. All previous charges stay in scope.
+        self.prefix=self.ledger_prefix+(namespace+"-" if namespace else "")
+        self.limit=min(CAP,int(cfg["budget_seconds"]))
+        if not 0<self.limit<=CAP: raise ValueError("invalid campaign cap")
+
+    def snapshot(self,persist=True):
+        with contextlib.closing(sqlite3.connect(self.db.resolve().as_uri()+'?mode=ro',uri=True,
+                        timeout=6)) as db:
+            db.row_factory=sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            query=" where project=? and substr(task_key,1,?)=?"
+            args=(self.project,len(self.ledger_prefix),self.ledger_prefix)
+            rows=[dict(r) for r in db.execute("select reservation_id,attempt,lease_id,task_key,host,"
+                "started_at,ended_at,runtime_s,outcome,exit_code from runs"+query,args)]
+            jobs=[dict(r) for r in db.execute("select id,task_key,status,assigned_host,attempts,"
+                "started_at,finished_at,last_outcome,last_exit_code,stop_at_epoch from reservations"+query,args)]
+        if len({j['task_key'] for j in jobs})!=len(jobs):
+            raise Blocked("duplicate reservations for task key")
+        for j in jobs:
+            n=len({r['lease_id'] for r in rows if r['reservation_id']==j['id']})
+            if j["attempts"]!=n and j["status"] not in ('running','admitted'):
+                raise Blocked(f"missing lease receipt for {j['id']}")
+        now=time.time()
+        used=charge(rows,now)
+        finished=charge([r for r in rows if r["ended_at"] is not None],now)
+        old=get(self.home/'budget.json',{})
+        if finished+0.01<old.get("finished_seconds",0):
+            raise Blocked("ledger regressed")
+        ids={j["id"] for j in jobs}
+        if any(j["id"] not in ids for j in old.get("jobs",[])):
+            raise Blocked("previous reservation missing")
+        if (self.home/'jobs.jsonl').exists():
+            for line in (self.home/'jobs.jsonl').read_text(encoding='utf-8-sig').splitlines():
+                if json.loads(line)['id'] not in ids:raise Blocked("unreconciled manual lease")
+        b=dict(updated_at=now,budget=self.limit,used_seconds=used,remaining=self.limit-used,
+               finished_seconds=finished,attempts=rows,jobs=jobs)
+        if persist:atomic(self.home/'budget.json',b)
+        return b
+
+    def preflight(self):
+        expected="observe_ascend_pool.ps1"
+        if not self.client.is_file() or self.client.name!=expected or not self.db.is_file():
+            raise Blocked("configured pool client or ledger unavailable")
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:18868/health",timeout=2) as r:
+            health=json.load(r)
+        if (health.get("service")!="ascend-npu-pool-v1"
+                or Path(health["workspace"]).resolve()!=self.deployment
+                or health.get("state_dir_id")!=hashlib.sha256(str(self.state).encode()).hexdigest()[:16]):
+            raise Blocked("pool instance or private state mismatch")
+        return True
+
+    def invoke(self,*args):
+        self.preflight()
+        cp=subprocess.run(["pwsh.exe","-NoProfile","-NonInteractive","-File",str(self.client),*args],
+            capture_output=True,encoding='utf-8',errors='replace',timeout=90,env=dict(os.environ,NPU_POOL_STATE_DIR=str(self.state)))
+        if cp.returncode:
+            raise Blocked(f"pool client exited {cp.returncode}: {cp.stderr[-400:]}")
+        if "-ReservationLogs" in args:
+            try:
+                doc=json.loads(cp.stdout)
+                return doc["text"] if isinstance(doc,dict) and "text" in doc else cp.stdout
+            except ValueError:
+                pass
+        return cp.stdout
+
+
+    def validate_command(self,argv):
+        if not argv or argv[0]!="bash" or len(argv)<2 or not argv[1].startswith(self.cfg["run"].split("/runs/")[0]+"/"):
+            raise ValueError("invalid command template")
+        if ".." in argv[1].split("/") or not all(isinstance(a,str) and "\x00" not in a for a in argv):
+            raise ValueError("unsafe command")
+
+    def lookup(self,submission_id):
+        return next((j for j in self.snapshot(False)["jobs"] if j["task_key"]==submission_id),None)
+
+    def status(self,reservation):
+        return next(j for j in self.snapshot(False)["jobs"] if j["id"]==reservation)
+
+    def attempts(self,reservation):
+        return [r for r in self.snapshot(False)["attempts"] if r["reservation_id"]==reservation]
+
+    def cancel(self,reservation):
+        self.status(reservation)
+        return self.invoke("-ReservationCancel",reservation)
+
+    def logs(self,reservation):
+        self.status(reservation)
+        return self.invoke("-ReservationLogs",reservation)
+
+    def submit(self,request,submission_id):
+        self.validate_command(request["argv"])
+        self.preflight()
+        shell=Path(__file__).with_name("reserve.ps1")
+        path=self.home/"intents"/(submission_id+".request.json")
+        atomic(path,dict(request=dict(request,key=submission_id),stop=request["stop"]))
+        cp=subprocess.run(["pwsh.exe","-NoProfile","-NonInteractive","-File",str(shell),
+            str(self.client),str(path),self.project],capture_output=True,encoding="utf8",
+            errors="replace",timeout=100,env=dict(os.environ,NPU_POOL_STATE_DIR=str(self.state)))
+        match=re.search(r"res_[0-9]+_[a-z0-9]+",cp.stdout)
+        if not match or cp.returncode:
+            raise Blocked("submission unconfirmed; reconcile before retry")
+        return match.group()

@@ -1,0 +1,53 @@
+[
+  {
+    "id": "glm54-c0",
+    "verified": true,
+    "evidence": "8ac388d80f3171d6f8982e1b4a9147b186560262d0302bf480adc8b150ed4075",
+    "features": {
+      "model": "glm54",
+      "backend": "megakernel_target",
+      "architecture": "glm54",
+      "weights": "C0:external",
+      "quantization": "w4a4",
+      "kv": "fp8",
+      "speculation": "mtp7",
+      "topology": "tp8-dp1-ep8",
+      "hardware": "A5",
+      "abi": "C0:external",
+      "contract": "c1-1k"
+    },
+    "pins": {
+      ".": "d13330ada0e03998c10df6e7ab095833afa6e486",
+      "3rdparty/HybridInfer": "e9dc326df9a7f3c0e39a21349674eeef33a7df63",
+      "3rdparty/HybridRSI": "3022b28d2f54cfec6a7b9f03690897dd01e8eb05",
+      "3rdparty/megakernel": "67d32bcdb752e7253f836721b556d29c710ec8f0",
+      "3rdparty/tpot41": "66e099a4f36d3f59a108edb8943033993e4aaaf0",
+      "3rdparty/megakernel/3rdparty/catlass": "203cb40329898d16e37b16f597d9e67c7155159a",
+      "3rdparty/megakernel/3rdparty/catlass_a5": "1e0503c9f1cfd1098ab9d529b7eb7173a1df1bb8"
+    }
+  },
+  {
+    "id": "glm54-release",
+    "features": {
+      "model": "glm54",
+      "backend": "megakernel_target",
+      "architecture": "glm54",
+      "weights": "local:resolve-before-use",
+      "quantization": "w4a4",
+      "kv": "fp8",
+      "speculation": "mtp7",
+      "topology": "tp8-dp1-ep8",
+      "hardware": "A5",
+      "abi": "local:resolve-before-use",
+      "contract": "c1-1k"
+    },
+    "verified": false,
+    "pins": {
+      ".": "54506efe6f4adb37c24c216c2ff12be5277bb234",
+      "HybridInfer": "commit",
+      "HybridRSI": "commit",
+      "megakernel": "commit",
+      "tpot41": "commit"
+    }
+  }
+]

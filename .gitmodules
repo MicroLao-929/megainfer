@@ -1,0 +1,15 @@
+[submodule "3rdparty/HybridRSI"]
+	path = 3rdparty/HybridRSI
+	url = https://github.com/MicroLao-929/HybridRSI.git
+[submodule "3rdparty/HybridInfer"]
+	path = 3rdparty/HybridInfer
+	url = https://github.com/MicroLao-929/HybridInfer.git
+[submodule "3rdparty/tpot41"]
+	path = 3rdparty/tpot41
+	url = https://github.com/MicroLao-929/tpot41.git
+[submodule "3rdparty/megakernel"]
+	path = 3rdparty/megakernel
+	url = https://github.com/MicroLao-929/megakernel.git
+[submodule "3rdparty/npu-pool-monitor"]
+	path = 3rdparty/npu-pool-monitor
+	url = https://github.com/MicroLao-929/npu-pool-monitor.git

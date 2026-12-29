@@ -1,0 +1,30 @@
+{
+  "model": "glm54",
+  "dtype": "w4a4",
+  "topology": "tp8-dp1-ep8",
+  "mtp": 7,
+  "concurrency": 1,
+  "lengths": [
+    512,
+    512,
+    512,
+    512,
+    512,
+    512,
+    512,
+    512,
+    2048,
+    2048,
+    2048,
+    2048,
+    2048,
+    2048,
+    2048,
+    2048
+  ],
+  "tokens": 1024,
+  "prefix_cache": false,
+  "scope": "vllm-bench-serve-sse",
+  "session": "target-106-static",
+  "budget_seconds": 172800
+}
