@@ -371,11 +371,16 @@ def sealed_prefix(spec, group, attempt):
 
 
 def execute(spec):
+    part=spec if "steps" in spec else None
+    if part:
+        spec=part["contract"]
+        validate_steps(part)
     import tempfile
     env=os.environ
     adaptive.verify(spec)
     versions=paths(spec)
     out=Path(spec["out"])
+    out.mkdir(parents=True,exist_ok=True)
     group=Path(tempfile.mkdtemp(dir=out,prefix="set."))
     rid,attempt,host=env["NPU_POOL_RESERVATION_ID"],env["NPU_POOL_ATTEMPT"],env["NPU_POOL_HOST"]
     (group/"receipt").write_text(rid+"\n"+attempt+"\n")
@@ -383,11 +388,14 @@ def execute(spec):
     atomic(group/"contract.json",spec)
     scope=machine(spec)
     atomic(group/"environment.json",scope)
+    if part:
+        check_environment(scope,part)
+        atomic(group/"part.json",part)
     resident=None
     units=[]
     prior={}
     done=set()
-    results=sealed_prefix(spec,group,attempt)
+    results=[] if part else sealed_prefix(spec,group,attempt)
     skipped=len(results)
     calibration=[]
 
@@ -414,6 +422,20 @@ def execute(spec):
         atomic(group/"units.json",units)
         print("ADAPTIVE_ARM",seq,slot,role,mode,round(row["tpot_ms"],4),flush=True)
         return row
+    if part:
+        try:
+            for slot,mode,native in part["steps"]:
+                if slot:
+                    print("ADAPTIVE_BEGIN",slot,"B",versions[slot]["source"],flush=True)
+                elif not native:
+                    print("ADAPTIVE_BEGIN",part["candidate"],"A",versions[part["candidate"]]["source"],flush=True)
+                measure(slot,mode,native=native)
+        finally:
+            if resident:resident.close()
+        require(machine(spec)==scope,"runtime drift")
+        (group/"complete").touch()
+        print("ADAPTIVE_SEGMENT_COMPLETE",part["name"],group,flush=True)
+        return
     try:
         if spec.get("commission"):
             calibration=[measure(0,"cold"),measure(1,"cold")]
@@ -457,7 +479,29 @@ def execute(spec):
     (group/"complete").touch()
     print("ADAPTIVE_COMPLETE",group,flush=True)
 
-def check_batch(contract,group,job):
+def validate_steps(part):
+    spec=part["contract"]
+    adaptive.verify(spec)
+    i=part["candidate"]
+    require(1<=i<=len(spec["candidates"]),"invalid segment version")
+    a,b=[0,spec["mode"],False],[i,spec["mode"],False]
+    n=[0,"cold",True]
+    allowed=[[n],[a,b],[b,a]]
+    if spec.get("commission"):
+        require(spec["mode"]=="resident" and len(spec["candidates"])==1,"wrong pilot")
+        allowed=[[[0,"cold",False]],[[1,"cold",False]],[a,b,b,a],[n]]
+    if part.get("final"):
+        require(spec["mode"]=="cold" and not spec.get("commission"),"non-cold final")
+        allowed=[[n,b],[b,n]]
+    require(part["steps"] in allowed,"illegal measurement boundary")
+
+
+def check_environment(scope,part):
+    require(scope.get("complete") and (part["environment"] is None or
+            digest(scope)==part["environment"]),"missing or changed machine fingerprint")
+
+
+def read_units(contract,group,job,part=None):
     """Independent replay. The host rejects even a successful reservation on mismatch."""
     adaptive.verify(contract)
     require(Path(contract["out"]).resolve().is_relative_to(P.parent/"runs"),"outside campaign")
@@ -472,6 +516,11 @@ def check_batch(contract,group,job):
     scope=get(group/"environment.json")
     require(scope["host"]==host and scope["dataset"]==contract["dataset"] and
             scope["protocol"]==PROTOCOL,"environment mismatch")
+    require((group/"part.json").exists()==bool(part),"unexpected segment")
+    if part:
+        validate_steps(part)
+        require(get(group/"part.json")==part and part["contract"]==contract,"segment changed")
+        check_environment(scope,part)
     units=get(group/"units.json")
     prior={}
     seen=set()
@@ -503,6 +552,24 @@ def check_batch(contract,group,job):
         for rank in range(8):
             log=single(group/"live",f"set.*/stream.*/rank-{rank}.log").read_text(errors="replace")
             require("GLM_RETIRED "+str(prior[rank]["session"])+" 0" in log,"missing final retirement")
+    return scope,units,rows,versions
+
+
+def check_segment(part,group,job):
+    spec=part["contract"]
+    scope,units,rows,versions=read_units(spec,group,job,part)
+    require([[x["slot"],x["mode"],x["role"]=="native"] for x in units]==part["steps"],
+            "incomplete or reordered measurement")
+    for unit,row in zip(units,rows,strict=True):
+        if unit["mode"]=="resident" and unit["precision"]:
+            remember_precision(spec,scope,versions[unit["slot"]],row)
+    return dict(rows=rows,environment=scope,group=str(group),verified=True)
+
+
+def check_batch(contract,group,job):
+    scope,units,rows,versions=read_units(contract,group,job)
+    spec=contract
+    host=scope["host"]
     raw=get(group/"results.json")
     initial=raw["calibration"]
     if contract.get("commission"):
@@ -558,6 +625,14 @@ def check_batch(contract,group,job):
     return dict(**raw,environment=scope,group=str(group),verified=True)
 
 
+def remember_precision(contract,scope,version,row):
+    key=digest([scope,version["pins"],version["binding"]])
+    arm=Path(row["arm"])
+    proof=dict(key=key,arm=str(arm),ids=ws.sha(arm/"c1.json"),audit=ws.sha(arm/"stream-audit.json"))
+    path=Path(contract["out"])/"precision"/(key+".json")
+    if not path.exists() or precision_ref(contract,scope,version) is None:atomic(path,proof)
+
+
 def record_anchor(contract,group,job):
     validated=check_batch(contract,group,job)
     scope=validated["environment"]
@@ -569,18 +644,18 @@ def record_anchor(contract,group,job):
             for row in x["rows"]:
                 if not row.get("precision"):continue
                 version=versions[x["slot"] if row["role"]=="candidate" else 0]
-                key=digest([scope,version["pins"],version["binding"]])
-                arm=Path(row["arm"])
-                proof=dict(key=key,arm=str(arm),ids=ws.sha(arm/"c1.json"),audit=ws.sha(arm/"stream-audit.json"))
-                path=Path(contract["out"])/"precision"/(key+".json")
-                if not path.exists() or precision_ref(contract,scope,version) is None:atomic(path,proof)
+                remember_precision(contract,scope,version,row)
     if not scope["complete"] or not record or record["native"]["lease"]!=job["id"]+":"+str(job["attempts"]):
         return dict(stored=False)
+    return save_anchor(contract,scope,result,record,job["id"])
+
+
+def save_anchor(contract,scope,result,record,rid):
     folder=Path(contract["out"])/"anchors"/digest(scope)
     for role,data in [("incumbent","a"),("candidate","b")]:
         row=next(x for x in result["rows"] if x["role"]==role)
         entry=dict(record,reference=row["fingerprint"],a_ttft=result["verdict"][data]["ttft_ms"])
-        path=folder/row["fingerprint"]/(job["id"]+".json")
+        path=folder/row["fingerprint"]/(rid+".json")
         if path.exists():require(get(path)==entry,"changed cache entry")
         else:atomic(path,entry)
     return dict(stored=True)

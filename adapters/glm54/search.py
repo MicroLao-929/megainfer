@@ -58,9 +58,15 @@ def submit(c,doc,d,label,minutes):
     sha=place(c.bridge,name,doc)
     cmd=["bash",c.root+"/tools/glm54_rsi/adaptive.sh",c.config["deployment"],name,sha]
     immutable(d/"cost.json",dict(requested_minutes=minutes))
-    rid=c.pool.ensure(label,minutes,cmd,keep=c.reserve)
-    c.save("measuring",current=rid)
-    job=c.pool.follow(rid)
+    from hybridrsi.scheduler.segments import group_or_parts
+    from . import segments
+    first=[[0,"cold",False]] if doc["commission"] else [[i,doc["mode"],False] for i in (0,1)]
+    job=group_or_parts(c.pool,label,minutes,cmd,keep=c.reserve,
+                       segment_minutes=segments.estimate(c,first),
+                       started=lambda rid:c.save("measuring",current=rid))
+    if job is None:
+        return segments.run_batch(c,doc,d,label)
+    rid=job["id"]
     gr=c.bridge.set_path(rid)
     result=c.bridge.workspace(action="adaptive_report",contract=doc,group=gr,job=job)
     if not result["verified"]:raise Blocked("unverified lease")
@@ -187,7 +193,7 @@ def qualification(c,n,d,trial,result):
              trial["repo"],trial["bins"],c.prefix+"/book/strategy.json",trial["plan"]]
     if needed=="delta":command.append("delta-only")
     rid=c.pool.ensure(f"qualify-e{n:05d}",cfg.get("qualification_minutes",36) if needed=="full"
-                      else cfg.get("delta_minutes",10),command,keep=c.reserve)
+                      else cfg.get("delta_minutes",10),command,keep=c.reserve,only=result["rows"][0]["host"])
     c.save("qualifying",current=rid)
     task=c.pool.follow(rid)
     gr=c.bridge.set_path(rid)
@@ -230,7 +236,7 @@ def advance(c):
         doc["mode"]=="resident",baseline=True,rates=search.get("rates"))
     c.emit("batch_planned",dict(contract_sha=doc["contract_id"],mode=doc["mode"],
            requested_minutes=minutes,threshold_bp=doc["policy"]["threshold_bp"],
-           candidate_count=len(doc["candidates"])),f"{n:05d}")
+           candidate_count=len(doc["candidates"]),metric_scope="estimated_full_group"),f"{n:05d}")
     try:
         result,job=submit(c,doc,folder,f"batch-e{n:05d}",minutes)
     except Blocked:
@@ -256,7 +262,10 @@ def advance(c):
     recent=list(c.state.get("recent",[]))
     deferred=list(search.get("deferred",[]))
     tried=list(search.get("tried",[]))
-    charges=sum(a["runtime_s"] or 0 for a in c.pool.attempts(job["id"]))
+    ids=[part["reservation"] for part in result.get("segments",[])] or [job["id"]]
+    charges=sum(a["runtime_s"] or 0 for rid in ids for a in c.pool.attempts(rid))
+    if result.get("segments"):
+        minutes=sum(part["request"]["minutes"] for part in result["segments"])
     rates=dict(search.get("rates",{}))
     # One charge per lease; never attribute the full batch to each candidate.
     def event(kind,data,number):
@@ -265,7 +274,8 @@ def advance(c):
     sampled=sum((row["end_ns"]-row["start_ns"])/1e9 for record in result["items"] for row in record["rows"])
     event("batch_settled",dict(contract_sha=doc["contract_id"],lease_seconds=charges,
         sampled_seconds=sampled,shared_seconds=max(0,charges-sampled),
-        requested_minutes=minutes,candidate_count=len(result["items"]),
+        requested_minutes=minutes,candidate_count=len(result["items"]),segment_count=len(ids),
+        allocation="same_host_segments" if result.get("segments") else "whole",
         untested=len(doc["candidates"])-len(result["items"]),mode=doc["mode"]),n)
     for i,x in enumerate(result["items"]):
         idx=n+i
@@ -283,7 +293,7 @@ def advance(c):
         if x.get("anchor"):
             native=x["anchor"]["native"]
             event("native_anchor",dict(verified=True,ttft_ms=native["ttft_ms"],
-                 tpot_ms=native["tpot_ms"],reused=native["lease"]!=rows[0]["lease"],
+                 tpot_ms=native["tpot_ms"],reused=native["lease"].split(":")[0] not in ids,
                  scope=x["scope"]),idx)
         if promote:
             require(i==len(result["items"])-1,"multiple winners")
@@ -354,7 +364,11 @@ def phase_review(c):
     group,rows=c.arms(label,trial+trial[::-1],minutes,keep=c.config.get("final_minutes",145)*60)
     from hybridrsi.evaluation.paired import PairedDecision
     gains=[PairedDecision().screen(u,v)["screen_gain"] for u,v in [(rows[0],rows[1]),(rows[3],rows[2])]]
-    require(len({(r["lease"],r["host"],r["dataset"]) for r in rows})==1,"mixed phase review")
+    if isinstance(group,dict):
+        from hybridrsi.evaluation.paired import verify_pairs
+        verify_pairs(rows,group["segments"])
+    else:
+        require(len({(r["lease"],r["host"],r["dataset"]) for r in rows})==1,"mixed phase review")
     rollback=all(g<0 for g in gains)
     changes=dict(reviewed=best["pins"]["."])
     if rollback:

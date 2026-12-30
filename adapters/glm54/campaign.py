@@ -92,10 +92,21 @@ class Campaign(CampaignLoop):
                 raise Blocked("unknown schedule")
             cmd.extend(["native" if role=="native" else "stream",w["repo"],w["bins"],
                         plan+("+on" if self.config.get("observe_progress",False) else "")])
-        rid=self.pool.ensure(label,minutes,cmd,keep=keep)
-        self.save("measuring",current=rid)
+        split=self.config.get("validation_contract")=="adaptive-v1" and label.startswith(("phase-","final-"))
         try:
-            task=self.pool.follow(rid)
+            if split:
+                from .segments import estimate,review
+                from hybridrsi.scheduler.segments import group_or_parts
+                segment=[[int(role=="candidate"),"cold",role=="native"] for role,_ in arms[:2]]
+                task=group_or_parts(self.pool,label,minutes,cmd,segment_minutes=estimate(self,segment),
+                    keep=keep,started=lambda r:self.save("measuring",current=r))
+                if task is None:
+                    return review(self,label,arms,keep,self.home/"samples"/label)
+                rid=task["id"]
+            else:
+                rid=self.pool.ensure(label,minutes,cmd,keep=keep)
+                self.save("measuring",current=rid)
+                task=self.pool.follow(rid)
         except Blocked:
             if not label.startswith("screen-e"):raise
             job=next(x for x in self.pool.snapshot()["jobs"] if x["id"]==rid)
@@ -393,7 +404,8 @@ class Campaign(CampaignLoop):
         group,rows=self.arms("final-"+best["pins"]["."][:12],trial+trial[::-1]+trial,
                               self.config.get("final_minutes",145))
         pairs=[(rows[0],rows[1]),(rows[3],rows[2]),(rows[4],rows[5])]
-        result=decide(pairs,rows[0],self.state["noise"],final=True)
+        parts=group["segments"] if isinstance(group,dict) else None
+        result=decide(pairs,rows[0],self.state["noise"],final=True,parts=parts)
         self.save("reached" if result["reached"] else "verified",current=None,final=result,
                   predicted_goal=False,final_head=best["pins"]["."])
         return result["reached"]

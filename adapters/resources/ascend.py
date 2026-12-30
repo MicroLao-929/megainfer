@@ -64,8 +64,12 @@ class Pool(Dispatch):
             if j["attempts"]!=n and j["status"] not in ('running','admitted'):
                 raise Blocked(f"missing lease receipt for {j['id']}")
         now=time.time()
-        used=charge(rows,now)
-        finished=charge([r for r in rows if r["ended_at"] is not None],now)
+        # Explicit carry-in is a debit only. It cannot create capacity or a pool receipt.
+        debit=self.cfg.get("prior_device_seconds",0)
+        if type(debit) not in (float,int) or not math.isfinite(debit) or not 0<=debit<=self.limit:
+            raise Blocked("invalid carried usage")
+        used=charge(rows,now)+debit
+        finished=charge([r for r in rows if r["ended_at"] is not None],now)+debit
         old=self.runtime.load('budget',{})
         if finished+0.01<old.get("finished_seconds",0):
             raise Blocked("ledger regressed")
@@ -76,7 +80,7 @@ class Pool(Dispatch):
             for line in (self.home/'jobs.jsonl').read_text(encoding='utf-8-sig').splitlines():
                 if json.loads(line)['id'] not in ids:raise Blocked("unreconciled manual lease")
         b=dict(updated_at=now,budget=self.limit,used_seconds=used,remaining=self.limit-used,
-               finished_seconds=finished,attempts=rows,jobs=jobs)
+               finished_seconds=finished,prior_device_seconds=debit,attempts=rows,jobs=jobs)
         b["jobs"].sort(key=lambda j:j["id"])
         b["attempts"].sort(key=lambda a:(a["reservation_id"],a["attempt"]))
         if persist:
@@ -113,6 +117,44 @@ class Pool(Dispatch):
                 pass
         return cp.stdout
 
+
+    def reservation_timing(self,rid):
+        with contextlib.closing(sqlite3.connect(self.db.resolve().as_uri()+"?mode=ro",uri=True,timeout=6)) as db:
+            row=db.execute("select r.created_at,r.finished_at,min(x.started_at),sum(x.runtime_s) "
+                "from reservations r join runs x on r.id=x.reservation_id "
+                "where r.id=? and r.project=? and r.status='done' group by r.id",(rid,self.project)).fetchone()
+        if not row or None in row: return dict(validation_status="timing_unavailable")
+        created,end,first,runtime=row
+        return dict(queue_seconds=round(max(0,first-created),3),wall_seconds=round(end-created,3),
+                    charged_seconds=round(runtime,3),validation_status="observed")
+
+    def admissible(self,label,minutes,only=None):
+        """Advisory only. The service still handles ranking, lock and admission."""
+        from urllib.parse import urlencode
+        self.preflight()
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        args=dict(arch="A5",project=self.project,task_key=self.prefix+label,expected_minutes=minutes)
+        if only:args["only"]=only
+        def query(path):
+            with opener.open("http://127.0.0.1:18868/api/"+path,timeout=8) as r:
+                return json.load(r)
+        try:
+            snapshot=query("latest")
+            result=query("admit?"+urlencode(args))
+            if not 0<=time.time()-float(snapshot["time"])<=30 or result["arch"]!="A5":
+                return None
+            if result["action"]=="wait":return False
+            if result["action"]=="apply" and result["admitted"]:
+                return not only or only in result["admitted"]
+        except (OSError,ValueError,KeyError,TypeError):
+            return None
+        return None
+
+    def waiting_revision(self,rid,key):
+        row=json.loads(self.invoke("-ReservationStatus",rid))
+        if (row["id"]==rid and row["task_key"]==key and row["project"]==self.project
+                and row["status"]=="queued" and row["attempts"]==0 and not row.get("assigned_host")):
+            return row.get("queue_revision")
 
     def validate_command(self,argv):
         if not argv or argv[0]!="bash" or len(argv)<2 or not argv[1].startswith(self.cfg["run"].split("/runs/")[0]+"/"):

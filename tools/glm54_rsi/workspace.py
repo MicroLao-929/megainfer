@@ -328,6 +328,23 @@ def main(payload):
     if action=="record_anchor":
         from batch import record_anchor
         return record_anchor(payload["contract"],Path(payload["group"]),payload["job"])
+    if action=="segment_report":
+        from batch import check_segment
+        return check_segment(payload["part"],Path(payload["group"]),payload["job"])
+    if action=="cached_native":
+        from batch import native_cache
+        return native_cache(payload["contract"],payload["environment"],payload["baseline"]) or {}
+    if action=="segment_anchor":
+        from batch import check_segment,save_anchor
+        group=Path(payload["group"])
+        part=payload["part"]
+        result=payload["item"]
+        verified=check_segment(part,group,payload["job"])
+        scope=verified["environment"]
+        anchor=result["anchor"]
+        require(verified["rows"]==[anchor["native"]] and anchor["scope"]==digest(scope)
+                and all(r["host"]==scope["host"] for r in result["rows"]),"invalid native anchor")
+        return save_anchor(part["contract"],scope,result,anchor,payload["job"]["id"])
     if action=="adaptive_report":
         from batch import check_batch
         return check_batch(payload["contract"],Path(payload["group"]),payload["job"])
