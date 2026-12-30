@@ -379,7 +379,7 @@ def advance(c):
                    source_digest=digest(summary),proposal_id=proposal["identity"]),idx)
         immutable(d/"decision.json",verdict)
         immutable(d/"sample.json",sample)
-        event("experiment_summary",dict(**round_measurement(verdict,sample),status=status,
+        event("experiment_summary",dict(**round_measurement(verdict,sample),status=status,proposal_id=proposal["identity"],
              promoted=promote,commit=verdict["tested"],files=[e["file"] for e in patch["edits"]],
              metric_scope=v.get("scope","full"),request_count=4 if v.get("scope")=="screen" else 16,
              mode=doc["mode"],risk=item["risk"],threshold_bp=v["threshold_bp"],gains=v["gains"],
