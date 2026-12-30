@@ -128,13 +128,14 @@ class Pool(Dispatch):
         return dict(queue_seconds=round(max(0,first-created),3),wall_seconds=round(end-created,3),
                     charged_seconds=round(runtime,3),validation_status="observed")
 
-    def admissible(self,label,minutes,only=None):
+    def admissible(self,label,minutes,only=None,exclude=None):
         """Advisory only. The service still handles ranking, lock and admission."""
         from urllib.parse import urlencode
         self.preflight()
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         args=dict(arch="A5",project=self.project,task_key=self.prefix+label,expected_minutes=minutes,retry_on_conflict=1)
         if only:args["only"]=only
+        if exclude:args["exclude"]=exclude
         def query(path):
             with opener.open("http://127.0.0.1:18868/api/"+path,timeout=8) as r:
                 return json.load(r)

@@ -236,6 +236,23 @@ def hot_row(folder,service,unit,contract,prior,precision):
                 timing_sha=ws.sha(folder/"official.json"),activation=prior[0]["generation"],
                 evidence_sha256=digest(report),precision=precision)
 
+def arm_timing(folder,unit,cases):
+    """One clock domain on the serving host. Includes graph construction in first use."""
+    records=[json.loads(line) for line in (folder/"stream-0.jsonl").read_text().splitlines()]
+    timed=records[-len(cases):]
+    warm=records[-len(cases)-1]
+    precision=records[:-len(cases)-1]
+    start=lambda x:x["started_ns"]
+    end=lambda x:x["events"][-1][0]
+    duration=lambda a,b:round((b-a)/1e9,6)
+    stamps=[unit["start_ns"],start(records[0]),end(precision[-1]) if precision else start(records[0]),
+            start(warm),start(timed[0]),end(timed[-1]),unit["end_ns"]]
+    require(stamps==sorted(stamps),"incomparable stage timestamps")
+    fields=("activation_seconds","precision_seconds","client_setup_seconds",
+            "warmup_seconds","measurement_seconds","cleanup_seconds")
+    return dict(zip(fields,(duration(a,b) for a,b in zip(stamps,stamps[1:]))))
+
+
 def arm_record(folder,gr,contract,unit,prior):
     gold=Path(contract["gold"])
     role,slot,seq=unit["role"],unit["slot"],unit["sequence"]
@@ -266,7 +283,8 @@ def arm_record(folder,gr,contract,unit,prior):
             require(row["plan"]==item["plan"] and row["build"]["manifest"]==item["binding"]["manifest"],"cold plan drift")
     require(row["dataset"]==contract["dataset"],"wrong sample")
     if role!="native" and contract.get("quick_gate"):
-        row.update(precision=unit["precision"],reuse=unit.get("reuse"))
+        row.update(precision=unit["precision"],reuse=unit.get("reuse"),
+                   stage_timing=arm_timing(folder,unit,search_cases(contract) or FULL))
     if search_cases(contract):
         if role=="native":
             raw=get(folder/"official.json")
@@ -630,12 +648,15 @@ def validate_steps(part):
     allowed=[[n],[a,b],[b,a]]
     if spec.get("graph_probe"):
         require(search_cases(spec) and spec.get("rebuild") and len(spec["candidates"])==1
-                and not part.get("final") and spec["mode"]=="resident" and part["steps"]==[a,b,a],
+                and not part.get("final") and spec["mode"]=="resident"
+                and part["steps"]==([a,b,b,a] if spec["graph_probe"]=="abba" else [a,b,a]),
                 "incomplete graph commissioning")
         return
     if search_cases(spec):
-        require(not part.get("final") and part["steps"]==[a,b],"screen cannot certify")
+        require(not part.get("final"),"screen cannot certify")
         allowed=[[a,b]]
+        if part.get("name")=="bundle" and spec["mode"]=="resident" and spec.get("quick_gate"):
+            allowed=[sum(([a,[j,"resident",False]] for j in range(1,len(spec["candidates"])+1)),[])]
     if spec.get("commission"):
         require(spec["mode"]=="resident" and len(spec["candidates"])==1,"wrong pilot")
         allowed=[[[0,"cold",False]],[[1,"cold",False]],[a,b,b,a],[n]]

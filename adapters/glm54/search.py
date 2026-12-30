@@ -117,7 +117,9 @@ def request_plan(c,n,folder,search):
     if frozen:return frozen
     c.prepared=[]
     top=policy.policy(search["misses"])["max_candidates"]
+    from hybridrsi.scheduler.pipeline import available
     catalog=get(c.home/"ready"/f"{n:05d}.json",[])
+    if c.config.get("lookahead"):catalog=available(c)+catalog
     # Extra slots are consumed only from reviewed, already prepared work. Never
     # call the Agent with an active lease or wait for a full batch.
     d=folder/"slot-1"
@@ -127,6 +129,12 @@ def request_plan(c,n,folder,search):
         if saved is None and search.get("revisit"):
             saved=rebase(c,search)
             if saved:atomic(d/"candidate.json",saved)
+        if saved is None and catalog and c.config.get("lookahead"):
+            for candidate in catalog:
+                if candidate["patch"]["parent"]==c.state["best"]["pins"]["."] and candidate["identity"] not in c.state["seen"]:
+                    validate_proposal(c,candidate)
+                    saved=immutable(d/"candidate.json",candidate)
+                    break
         if saved is None:
             saved=c.create_proposal(n,d)
     except (ValueError,SyntaxError) as exc:
@@ -166,8 +174,8 @@ def make_plan(c,n,folder,search):
         selected="resident" if hot else "cold"
         if mode and selected!=mode:break
         mode=selected
-        if admission.estimate(items+[{}],mode=="resident",baseline=True,
-                rates=search.get("rates"))>c.config.get("batch_target_minutes",160) and items:break
+        if (not c.config.get("fast_screen") and admission.estimate(items+[{}],mode=="resident",
+                baseline=True,rates=search.get("rates"))>c.config.get("batch_target_minutes",160) and items):break
         if j>1 and any(scope.resolve(x)[2] for x in changes):break
         if not (d/"forecast.json").exists():c.forecast(n+j-1,d,c.state["best"])
         c.guard()
@@ -179,7 +187,21 @@ def make_plan(c,n,folder,search):
             ticket=freeze_candidate(c.home,d,record,get(d/"forecast.json")["advice"])
             c.emit("prediction_sealed",dict(ticket=ticket["ticket"],**ticket["advice"]),f"{n+j-1:05d}")
         items.append(record)
-    return contract(c,items,mode)
+    parent=c.state["best"]
+    rebuild=False
+    if len(items)==1 and c.config.get("validated_builders"):
+        before=parent["binding"].get("recipe")
+        after=items[0]["binding"].get("recipe")
+        adapters={e["file"] for e in proposals[0]["patch"]["edits"]}
+        if (before and after and before!=after and set((before,after))<=set(c.config["validated_builders"])
+                and adapters=={"mk/moe.py","mk/dense.py"}
+                and parent["bins"]==items[0]["bins"] and parent["binding"]["variant"]==
+                    items[0]["binding"]["variant"]=={"queue":"base","python":"cat"}):
+            mode="resident"
+            rebuild=True
+    doc=contract(c,items,mode)
+    if rebuild:doc=policy.freeze(dict(policy.verify(doc),rebuild=True))
+    return doc
 
 
 def qualification(c,n,d,trial,result):
@@ -232,15 +254,22 @@ def advance(c):
     if not doc:doc=make_plan(c,n,folder,search)
     policy.verify(doc)
     proposals=get(folder/"proposals.json")
+    from hybridrsi.scheduler.pipeline import prefetch
     require(doc["current"]==c.state["best"] and doc["misses"]==search["misses"],"stale plan")
     for j,trial in enumerate(doc["candidates"]):
         require(trial["candidate_id"]==identity(proposals[j]["patch"]),"candidate changed")
+    prefetch(c,n+len(doc["candidates"]),proposals[:len(doc["candidates"])],validate_proposal)
     cost=get(folder/"cost.json")
-    minutes=cost["requested_minutes"] if cost else admission.estimate(doc["candidates"],
-        doc["mode"]=="resident",baseline=True,rates=search.get("rates"))
+    if cost:minutes=cost["requested_minutes"]
+    elif doc.get("quick_gate"):
+        from .segments import estimate
+        minutes=estimate(c,[[i,doc["mode"],False] for i in (0,1)],fast=True)
+    else:
+        minutes=admission.estimate(doc["candidates"],doc["mode"]=="resident",
+                                   baseline=True,rates=search.get("rates"))
     c.emit("batch_planned",dict(contract_sha=doc["contract_id"],mode=doc["mode"],
            requested_minutes=minutes,threshold_bp=doc["policy"]["threshold_bp"],
-           candidate_count=len(doc["candidates"]),metric_scope="estimated_full_group"),f"{n:05d}")
+           candidate_count=len(doc["candidates"]),metric_scope="first_screen_estimate" if doc.get("quick_gate") else "estimated_full_group"),f"{n:05d}")
     try:
         result,job=submit(c,doc,folder,f"batch-e{n:05d}",minutes)
     except Blocked:
@@ -275,11 +304,14 @@ def advance(c):
     def event(kind,data,number):
         pending.append(dict(kind=kind,data=data,number=f"{number:05d}",
                             id=digest([doc["contract_id"],number,kind])))
-    sampled=sum((row["end_ns"]-row["start_ns"])/1e9 for record in result["items"] for row in record["rows"])
+    timings={row["arm_id"]:row for record in result["items"] for row in
+             record["rows"]+record.get("quick",{}).get("rows",[])}
+    sampled=sum((row["end_ns"]-row["start_ns"])/1e9 for row in timings.values())
     event("batch_settled",dict(contract_sha=doc["contract_id"],lease_seconds=charges,
         sampled_seconds=sampled,shared_seconds=max(0,charges-sampled),
         requested_minutes=minutes,candidate_count=len(result["items"]),segment_count=len(ids),
-        allocation="same_host_segments" if result.get("segments") else "whole",
+        allocation=("elastic_screens" if result.get("lane_count",1)>1 else
+                    "same_host_segments" if result.get("segments") else "whole"),
         untested=len(doc["candidates"])-len(result["items"]),mode=doc["mode"]),n)
     for i,x in enumerate(result["items"]):
         idx=n+i
@@ -316,8 +348,17 @@ def advance(c):
                 evidence=digest(rows),hotspot=proposal.get("outer",{}).get("focus"),pins=item["pins"]))
         if proposal.get("revisit_key"):
             tried.append(proposal["revisit_key"])
-        costs=[(r["end_ns"]-r["start_ns"])/1e9 for r in rows]
-        if doc["mode"]=="cold":
+        charged={r["arm_id"]:r for r in rows+x.get("quick",{}).get("rows",[])}
+        costs=[(r["end_ns"]-r["start_ns"])/1e9 for r in charged.values()]
+        if all("stage_timing" in r for r in charged.values()):
+            phases={k:sum(r["stage_timing"][k] for r in charged.values())
+                    for k in next(iter(charged.values()))["stage_timing"]}
+            event("validation_timing",dict(**phases,arm_count=len(charged),
+                checks=sum(bool(r.get("precision")) for r in charged.values()),
+                reuse_count=sum(bool(r.get("reuse")) for r in charged.values()),
+                request_count=sum(len(r.get("cases") or range(16)) for r in charged.values()),
+                mode=doc["mode"],proposal_id=proposal["identity"],scope=v.get("scope","full")),idx)
+        if doc["mode"]=="cold" and not doc.get("quick_gate"):
             rates["cold_arm"]=(rates.get("cold_arm",[])+costs)[-24:]
         rates["request"]=(rates.get("request",[])+[
             (r["tpot_ms"]*1023+r["ttft_ms"])/1000 for r in rows])[-48:]
@@ -330,6 +371,10 @@ def advance(c):
             summary=x["quick"]
             immutable(d/"quick.json",summary)
             event("quick_screen",dict(gain=summary["verdict"]["gain"],request_count=4,
+                   threshold_bp=summary["verdict"]["rejection_bp"],
+                   checks=sum(bool(r.get("precision")) for r in summary["rows"]),
+                   reused=any(bool(r.get("reuse")) for r in summary["rows"]),
+                   seconds=sum((r["end_ns"]-r["start_ns"])/1e9 for r in summary["rows"]),
                    action=summary["verdict"]["action"],verified=True,
                    source_digest=digest(summary),proposal_id=proposal["identity"]),idx)
         immutable(d/"decision.json",verdict)

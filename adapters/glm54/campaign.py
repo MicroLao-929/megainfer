@@ -297,7 +297,7 @@ class Campaign(CampaignLoop):
                 dest=get(d/"stage-intent.json")["dest"]
                 record=self.change(action="recover_stage",dest=dest,pins=best["pins"],patch=proposal["patch"])
             else:
-                dest=self.tree(f"e{n:05d}",best["pins"])
+                dest=self.tree(f"e{n:05d}-"+proposal["identity"][:12],best["pins"])
                 atomic(d/"stage-intent.json",dict(dest=dest,identity=proposal["identity"]))
                 record=self.change(action="stage",dest=dest,pins=best["pins"],patch=proposal["patch"])
             record.update(repo=dest,bins=best["bins"],plan=record.get("plan",best.get("plan","base")))
@@ -428,7 +428,15 @@ class Campaign(CampaignLoop):
             require(proof and proof.get("verified") and proof.get("contract")=="adaptive-v1"
                     and digest(proof)==self.state.get("activation_proof")
                     and proof["pins"]==self.bridge.workspace(action="pins")
-                    and proof["hot_files"]==self.config.get("hot_files",[]),"missing adaptive release proof")
+                    and proof["hot_files"]==self.config.get("hot_files",[])
+                    and proof.get("builders",[])==self.config.get("validated_builders",[])
+                    and proof.get("validation_policy")==self.config.get("validation_policy"),
+                    "missing adaptive release proof")
+            if proof.get("validation_policy"):
+                require(proof["validation_policy"]==digest({k:self.config.get(k) for k in
+                        ("fast_screen","screen_reject_bp","elastic_screens","lookahead",
+                         "screen_bundle_minutes","lookahead_size","prior_device_seconds")}),
+                        "changed validation or scheduling policy")
         if self.config.get("submission_namespace")=="p55" or self.state.get("continuation_digest"):
             info=dict(lock or {})
             checksum=info.pop("checksum",None)

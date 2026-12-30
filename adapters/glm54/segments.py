@@ -47,7 +47,7 @@ class Measurements:
         self.jobs=[]
         self.last=None
 
-    def part(self,name,steps,*,candidate=1,final=False,screen=False):
+    def part(self,name,steps,*,candidate=1,final=False,screen=False,prepare=False,lane=None,on_running=None):
         from .search import immutable,place
         c,spec=self.c,self.spec
         if screen:
@@ -77,7 +77,9 @@ class Measurements:
             self.jobs.append(job)
             return c.bridge.workspace(action="segment_report",**self.last)
         minutes=estimate(c,steps,fast=screen,required=part.get("required_proofs"),search=bool(quick))
-        result=self.series.run(name,minutes,argv,keep=self.keep,started=started,replay=replay)
+        if prepare:return minutes,argv
+        result=self.series.run(name,minutes,argv,keep=self.keep,started=started,replay=replay,
+                               lane=lane,on_running=on_running)
         require([r["role"] for r in result["rows"]]==[
             "native" if n else "candidate" if i else "incumbent" for i,_,n in steps],
             "incorrect measurement order")
@@ -116,6 +118,88 @@ class Measurements:
                     reference=rows[0]["fingerprint"],a_ttft=rows[0]["ttft_ms"])
 
 
+def prepare_screens(c,spec,folder,label,primary):
+    """Stage at most two independent first pairs. All followups stay host-bound."""
+    from hybridrsi.scheduler.pipeline import should_expand
+    from .search import immutable
+    mode=spec["mode"]
+    count=len(spec["candidates"])
+    frozen=primary.folder/"layout.json"
+    layout=get(frozen)
+    def steps(i):return [[0,mode,False],[i,mode,False]]
+    bundle=sum((steps(i) for i in range(1,count+1)),[])
+    if not layout:
+        cost=estimate(c,bundle,fast=True)
+        if (mode=="resident" and cost<=c.config.get("screen_bundle_minutes",60)
+                and c.pool.admissible(label+"-bundle",cost) is True):
+            choice="bundle"
+        elif (c.config.get("elastic_screens") and
+              c.pool.snapshot(False)["remaining"]>c.reserve+2*estimate(c,steps(1),fast=True)*60+420):
+            choice="elastic"
+        else:choice="independent"
+        layout=immutable(frozen,dict(mode=choice,contract=spec["contract_id"]))
+    require(layout["contract"]==spec["contract_id"],"different parent batch")
+    if layout["mode"]=="bundle":
+        all_rows=primary.part("bundle",bundle,screen=True)
+        return {i:(primary,all_rows[2*i-2:2*i],primary.series.groups[-1]) for i in range(1,count+1)}
+    if layout["mode"]!="elastic":return {}
+    second=Measurements(c,spec,Path(folder)/"secondary",label,c.reserve)
+    task=label+"-c2-screen"
+    receipt=c.home/"intents"/(task+".json")
+    minutes,argv=second.part("c2-screen",steps(2),candidate=2,screen=True,prepare=True)
+    first=estimate(c,steps(1),fast=True)
+    group=spec["contract_id"]
+    once=False
+
+    def expand(job,budget):
+        nonlocal once
+        if once or receipt.exists():return
+        once=True
+        c.guard()
+        if not job.get("assigned_host") or not job.get("started_at"):return
+        import time
+        remaining=max(0,first*60-(time.time()-job["started_at"]))
+        # Waiting on the first device or no independent capacity cannot save time.
+        if not should_expand(remaining,minutes*60,c.config.get("parallel_wait_s",60),
+                             c.config.get("parallel_setup_s",120),budget["remaining"],c.reserve+360):return
+        host=job["assigned_host"]
+        if c.pool.admissible(task,minutes,exclude=host) is not True:return
+        lane=dict(group=group,side=2,primary=job["id"],host=host)
+        from hybridrsi.store import Blocked, Exhausted
+        try:
+            rid=c.pool.ensure(task,minutes,argv,keep=c.reserve,lane=lane)
+        except (Blocked,Exhausted):
+            if receipt.exists():raise
+            return
+        c.emit("parallel_screen",dict(parent=spec["current"]["pins"]["."],
+              contract_sha=group,reservation_id=rid,active_reservations=2,requested_minutes=minutes))
+    try:
+        rows=primary.part("c1-screen",steps(1),screen=True,
+                          lane=dict(group=group,side=1),on_running=expand)
+    except Exception:
+        # Do not orphan a second screen if an independent primary fails.
+        secondary=get(receipt)
+        if secondary and secondary.get("reservation"):
+            rid=secondary["reservation"]
+            job=c.pool.status(rid)
+            if job["status"]=="queued" and job.get("attempts")==0:
+                rev=c.pool.waiting_revision(rid,secondary["submission"])
+                if rev is not None:
+                    c.pool.withdraw_waiting(rid,secondary["submission"],0,rev,
+                                            "drain-"+digest([rid,rev])[:30])
+                job=c.pool.status(rid)
+            if job["status"] in ("queued","running","admitted","cancel_requested","cancelling"):
+                c.pool.follow(rid)
+        raise
+    results={1:(primary,rows,primary.series.groups[-1])}
+    if receipt.exists():
+        lane=get(receipt)["request"]["lane"]
+        require(lane["group"]==group and lane["side"]==2,"different secondary")
+        peer=second.part("c2-screen",steps(2),candidate=2,screen=True,lane=lane)
+        results[2]=(second,peer,second.series.groups[-1])
+    return results
+
+
 def run_batch(c,spec,folder,label):
     from .search import immutable
     run=Measurements(c,spec,folder,label,c.reserve)
@@ -123,6 +207,12 @@ def run_batch(c,spec,folder,label):
     pilot=spec["commission"]
     initial=[]
     items=[]
+    primary=run
+    screens={}
+    if spec.get("quick_gate") and len(spec["candidates"])>1:
+        screens=prepare_screens(c,spec,folder,label,primary)
+    runs=[primary]
+    if 2 in screens and screens[2][0] is not primary:runs.append(screens[2][0])
     if pilot:
         for slot in (0,1):
             initial.extend(run.part("cold-"+str(slot),[[slot,"cold",False]]))
@@ -130,11 +220,19 @@ def run_batch(c,spec,folder,label):
         rows=[]
         proofs=[]
         summary=None
+        run=primary
         if spec.get("quick_gate"):
-            small=run.part(f"c{index}-screen",[[0,mode,False],[index,mode,False]],candidate=index,screen=True)
+            if index in screens:
+                run,small,receipt=screens[index]
+            else:
+                if index==2 and (Path(folder)/"secondary"/"segments"/"c2-screen.input.json").exists():
+                    run=Measurements(c,spec,Path(folder)/"secondary",label,c.reserve)
+                    runs.append(run)
+                small=run.part(f"c{index}-screen",[[0,mode,False],[index,mode,False]],candidate=index,screen=True)
+                receipt=run.series.groups[-1]
             guard=spec["quick_gate"]["reject_bp"]
             initial_result=adaptive.screen(small,spec["policy"],guard)
-            summary=dict(rows=small,verdict=initial_result,receipt=run.series.groups[-1])
+            summary=dict(rows=small,verdict=initial_result,receipt=receipt)
             immutable(run.folder/f"screen-{index}.json",summary)
             if initial_result["action"]=="rejected":
                 items.append(dict(slot=index,rows=small,verdict=initial_result,
@@ -165,7 +263,13 @@ def run_batch(c,spec,folder,label):
             if run.last["part"]["name"]=="native":
                 c.bridge.workspace(action="segment_anchor",item=item,**run.last)
             break
-    result=dict(run.finish(),items=items,calibration=initial)
+    result=dict(primary.finish(),items=items,calibration=initial)
+    if len(runs)>1:
+        result["segments"]=[q for runner in runs for q in runner.finish()["segments"]]
+        result["lane_count"]=2 if 2 in screens else 1
+    if screens:
+        result["superseded_screens"]=[dict(index=i,proof=receipt,rows=rows)
+            for i,(_,rows,receipt) in screens.items() if i>len(items)]
     immutable(Path(folder)/"validated.json",result)
     return result,run.jobs[-1]
 
