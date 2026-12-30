@@ -246,6 +246,7 @@ class Campaign(CampaignLoop):
         files=self.bridge.workspace(action="catalog",**args)
         advice=self.forecast(n,d,best)
         observation=dict(parent=parent,profile=self.state["profile"],files=files,prior=self.state.get("recent",[]),
+                         prepared=getattr(self,"prepared",[]),
                          advice=advice,goal="Reduce verified C1 TPOT. Prioritize measured MegaKernel exposure.")
         fetch=lambda files:self.bridge.workspace(action="read_sources",files=files,**args)
         outer,patch,identity=propose_changes(call,self.home,d,observation,fetch,scope.review,self.guard)
@@ -321,6 +322,12 @@ class Campaign(CampaignLoop):
             raise Blocked("version and queue differ")
         return proof
 
+    def step(self):
+        if self.config.get("validation_contract")!="adaptive-v1":
+            return super().step()
+        from .search import advance
+        return advance(self)
+
     def compare(self,n,trial,d):
         from adapters.glm54.simulation.advisor import freeze_candidate,feedback
         current=self.state["best"]
@@ -378,6 +385,9 @@ class Campaign(CampaignLoop):
         return result
 
     def final(self):
+        if self.config.get("validation_contract")=="adaptive-v1":
+            from .search import phase_review
+            phase_review(self)
         best=self.state["best"]
         trial=[("native",best),("candidate",best)]
         group,rows=self.arms("final-"+best["pins"]["."][:12],trial+trial[::-1]+trial,
@@ -399,6 +409,14 @@ class Campaign(CampaignLoop):
             inspect_manifest(c0)
         best=self.state.get("best")
         lock=get(self.home/"continuation-lock.json")
+        if self.config.get("validation_contract")=="adaptive-v1":
+            from hybridrsi.evaluation.paired import require
+            require(not (self.home/"migration-fence.json").exists(),"retired run")
+            proof=get(self.home/"activation-proof.json")
+            require(proof and proof.get("verified") and proof.get("contract")=="adaptive-v1"
+                    and digest(proof)==self.state.get("activation_proof")
+                    and proof["pins"]==self.bridge.workspace(action="pins")
+                    and proof["hot_files"]==self.config.get("hot_files",[]),"missing adaptive release proof")
         if self.config.get("submission_namespace")=="p55" or self.state.get("continuation_digest"):
             info=dict(lock or {})
             checksum=info.pop("checksum",None)
@@ -421,6 +439,9 @@ class Campaign(CampaignLoop):
             raise Blocked("changed incumbent")
 
     def prepare_run(self,action):
+        if self.config.get("validation_contract")=="adaptive-v1":
+            from .search import flush_events
+            flush_events(self)
         if action not in ("resume","recover") and self.state.get("continuation_digest"):
             self.validate_runtime()
         if not self.state.get("c0") and action in ("bootstrap","resume") and (self.home/"boot.json").exists():

@@ -41,9 +41,15 @@ def check_wire(folder,baseline):
     return inputs,ref,transport
 
 
-def verify(folder,baseline):
+def verify(folder,baseline,*,resident=False,precision=True):
     require((folder/'complete').exists(), 'unfinished launch')
-    inputs,ref,transport=check_wire(folder,baseline)
+    if precision:
+        inputs,ref,transport=check_wire(folder,baseline)
+    else:
+        require(resident,"cold arm cannot skip independent precision")
+        check_reference(baseline)
+        inputs,ref,transport=read(folder/"inputs.json"),read(baseline/"c1.json"),None
+        require(inputs==read(baseline/"inputs.json"),"replay input drift")
     report=read_report(folder)
     leader=None
     evidence=[]
@@ -54,14 +60,20 @@ def verify(folder,baseline):
         check_graph(info,106,folder,rules=rules,evidence=proof)
         identity=audit_identity(folder,rank,info)
         records=[json.loads(l) for l in (folder/f'stream-{rank}.jsonl').read_text().splitlines()]
-        require(len(records)>=33 and [r['index'] for r in records[:16]]==list(range(16))
+        required=33 if precision else 17
+        require((len(records)==required if resident else len(records)>=required) and
+                (not precision or [r['index'] for r in records[:16]]==list(range(16)))
                 and [r['index'] for r in records[-16:]]==list(range(16)), 'missing official requests or warmup')
         d=folder/f'weight-audit-{rank}'
         views={(a,b) for a,b,*_ in read(d/'bindings.json').values()}
         actual={(a,b) for task in read(d/'prefill.json')['tasks'] for _,a,b in task[4]}
         require(views==actual and len({k for k,_ in views})==info['bindings']['storages'], 'weight storage')
-        n=0
+        act=read(folder/f"activation-{rank}.json") if resident else None
+        n=act["replay_base"] if resident else 0
         for j,(r,step) in enumerate(zip(records,read(d/'steps.json'),strict=True)):
+            if resident:
+                require(r["global_serial"]==act["serial_base"]+j and r["epoch"]==act["generation"]
+                        and r["arm_seq"]==act["sequence"],"mixed generation")
             i=r['index']
             require(0<=i<16 and r['serial']==j and r['rank']==rank and r['dp']==0 and
                     r['topology']=='tp8-dp1-ep8' and r['mtp']==7 and r['target_end']==106,'rank')
@@ -76,8 +88,14 @@ def verify(folder,baseline):
                     and step['replays']==n, 'weight evidence')
             if rank==0:
                 require(not r['disconnected'] and [e[1] for e in r['events']]==[1]+[e[3] for e in r['rounds']], 'unverified SSE')
-                if j<16:
+                if precision and j<16:
                     require(transport[i]['chunks']==[e[1] for e in r['events']], 'wire chunks')
+        if resident:
+            closed=read(folder/f"sealed-{rank}.json")
+            require(closed["replays"]==n and closed["serial"]==act["serial_base"]+required and
+                    closed["arm"]==act["sequence"] and closed["epoch"]==act["generation"] and
+                    act["session"]==identity["session"]==closed["session"] and
+                    act["pid"]==identity["pid"] and closed["rank"]==rank,"unsealed arm")
         trace=[r['rounds'] for r in records]
         if leader is not None:
             require(trace==leader,'rank trace mismatch')

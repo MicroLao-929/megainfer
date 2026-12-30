@@ -57,7 +57,11 @@ def schedule(root):
 
 
 def api_profile(root):
-    files=("benchmarks/glm54/full/device_sample.py","benchmarks/glm54/full/delta.py",
+    files=("benchmarks/glm54/full/activation.py","benchmarks/glm54/full/rank_channel.py",
+           "benchmarks/glm54/full/weight_audit.py","benchmarks/glm54/probe.py",
+           "tools/glm54_rsi/adaptive.sh","tools/glm54_rsi/batch.py","adapters/glm54/admission.py",
+           "3rdparty/HybridRSI/hybridrsi/evaluation/adaptive.py",
+           "3rdparty/HybridInfer/hybridinfer/core/resident.py","benchmarks/glm54/full/device_sample.py","benchmarks/glm54/full/delta.py",
            "tools/glm54_rsi/qualification.sh","benchmarks/glm54/full/register_external.py","benchmarks/glm54/full/build.sh",
            "benchmarks/glm54/full/audit_semantics.py","benchmarks/glm54/full/audit_hot.py",
            "benchmarks/glm54/full/arms.sh","benchmarks/glm54/full/target.sh",
@@ -321,6 +325,12 @@ def where(payload):
 
 def main(payload):
     action=payload["action"]
+    if action=="record_anchor":
+        from batch import record_anchor
+        return record_anchor(payload["contract"],Path(payload["group"]),payload["job"])
+    if action=="adaptive_report":
+        from batch import check_batch
+        return check_batch(payload["contract"],Path(payload["group"]),payload["job"])
     if action=="pins":
         root=where(payload) if payload.get("dest") else MAIN
         # A restored historical checkout has no tool gitlink.
@@ -333,7 +343,10 @@ def main(payload):
         require(bins.resolve()==bins and bins.is_dir(),"invalid binary path")
         subprocess.run(["sha256sum","-c","--quiet","manifest.sha256"],cwd=bins,check=True)
         require(api_profile(dest)==api_profile(MAIN),"verification policy drift")
-        return dict(plan=schedule(dest),manifest=sha(bins/"manifest.sha256"),policy=digest(api_profile(dest)))
+        from adapters.glm54.admission import descriptor
+        choice=dest/"models/glm54/assembly.json"
+        v=descriptor(choice.read_bytes() if choice.is_file() else None,schedule(dest))
+        return dict(plan=v["queue"],variant=v,manifest=sha(bins/"manifest.sha256"),policy=digest(api_profile(dest)))
     if action=="qualification":
         dest=where(payload)
         require(revisions(dest)==payload["pins"],"candidate pins changed")
@@ -342,6 +355,7 @@ def main(payload):
         report=verify_qualification(folder,Path(payload["gold"]),dest,Path(payload["bins"]))
         require(report==read(folder/"qualification.json"),"qualification evidence drift")
         require(report["plan"]==schedule(dest),"qualification verified a different schedule")
+        require(bool(report["hot"])==(payload.get("scope","full")=="full"),"incomplete qualification")
         return report
     if action=="binary":
         root=Path(payload["root"])
@@ -385,9 +399,12 @@ def main(payload):
     if action=="stage":return stage_candidate(where(payload),payload["pins"],payload["patch"])
     if action=="summary":
         folder=Path(payload["group"])
-        samples=[item for item in folder.glob("stream.*")
+        items=payload.get("measurements")
+        samples=[Path(item) for item in items] if items else [item for item in folder.glob("stream.*")
                  if (item/"versions").read_text().splitlines()[0]==payload.get("version",(item/"versions").read_text().splitlines()[0])]
         require(samples and len(samples)==payload.get("arms",1),"ambiguous profile version")
+        if items:
+            require(all(x.resolve().is_relative_to(folder.resolve()) for x in samples),"external sample")
         item=samples[0]
         data=[json.loads(l) for l in (item/"stream-0.jsonl").read_text().splitlines()][-16:]
         if len(samples)>1:

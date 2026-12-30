@@ -22,6 +22,8 @@ def main():
                                      "preflight","bootstrap","consume","watch","_worker"))
     p.add_argument("--boot",type=Path)
     args=p.parse_args()
+    if (args.home/"migration-fence.json").exists() and args.action not in ("status","stop","pause","interrupt"):
+        raise Blocked("retired activity; use its verified successor")
     c=Campaign(args.home)
     if args.action=="status":
         print(json.dumps(dict(state=c.state,ledger=c.pool.snapshot(False)),indent=2))

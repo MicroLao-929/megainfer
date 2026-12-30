@@ -87,6 +87,11 @@ def rank_main(a):
             print("IPC_ONLINE",a.rank,flush=True)
             import signal
             faulthandler.register(signal.SIGUSR2,all_threads=True)
+        if mode in ("stream","delta") and os.environ.get("GLM_RSI_PROJECT"):
+            cfg=Path(os.environ["GLM_RSI_PROJECT"])/"models/glm54/assembly.json"
+            if cfg.is_file():
+                from hybridinfer.backends.vllm_ascend.glm54.hot import compose_stack,compose_cat
+                worker.assemble_target={"cat":compose_cat,"stack":compose_stack}[json.loads(cfg.read_bytes())["assembly"]]
         if mode == "stream":
             from stream_rank import serve
             serve(worker, weight_audit, a, requests)

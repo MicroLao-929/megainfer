@@ -11,7 +11,7 @@ def filehash(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def capture(worker, folder):
+def capture(worker, folder, *, source_root=None):
     graph=worker.session.graph
     home=Path(os.environ["MEGA_KERNEL_HOME"]).resolve()
     modules={}
@@ -27,7 +27,7 @@ def capture(worker, folder):
         path=getattr(module,"__file__",None)
         if not path:continue
         path=Path(path).resolve()
-        if path.suffix==".py" and not path.is_relative_to(folder/"source"):
+        if path.suffix==".py" and not path.is_relative_to((source_root or folder)/"source"):
             raise RuntimeError(f"import drift: {name} loaded from {path}")
         if path.is_file():modules[name]=str(path)
     actual={p.relative_to(home).as_posix():filehash(p) for p in loaded}

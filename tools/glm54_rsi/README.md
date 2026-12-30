@@ -50,3 +50,13 @@ policy. A strategy update must be measured separately from engine changes.
 ## 控制器与看护进程
 
 在可信开发副本执行 `python tools/glm54_rsi/controller.py HOME resume` 恢复已暂停的活动。命令行和看板复用同一单写锁。若本机看护进程意外退出，可用 `python tools/glm54_rsi/controller.py HOME watch` 重新连接尚在运行的活动。该入口不会越过用户暂停或终止状态。读取机时请用 `status`，历史预算文件可能滞后。active reservation、lease 和 attempt 必须与原始机池记录一致，出现不一致应保留原始证据。
+
+## 分级验收与兼容性
+
+新活动显式配置 `validation_contract=adaptive-v1`。原生对照和独立冷终验继续使用原生服务，普通候选使用受信批内执行器。常驻准入要求通过冷热同版实测，并在活动凭证中指定已验证的文件。当前已注册的模型入口为 `models/glm54/assembly.json` 的 cat/stack 和 `models/glm54/schedule.json` 的 base/stagger。实际可用范围取已验证清单的交集，任意 Python 或 C++ 改动不能假设可以热加载。
+
+安全门槛为每批独立预热与 16 条 1K 正式请求，逐 ID、逐卡、权重绑定和实际 Session 审计。新候选另做全量独立精度。使用同环境精度证据时保留原始收据。切回现任执行第 0、8 号样本快检。原生 TTFT 基线仅在受信环境身份可证明且无漂移时复用，接近上限或证据缺失时重新测量。
+
+可信控制器先产生候选和冻结合同，再通过唯一机池客户端预约。可在活动目录下 `ready/NNNNN.json` 预置同一父版本下已经审查的附加候选列表，N 为起始轮次。所有补丁都重新检查，不拼接不同尝试的性能数据。资格分级时需要独立的可复用证据；缺失时升级为完整验证。热切换异常隔离，禁止用冷启动掩盖精度错误。
+
+诊断准入必须先使用完整独立冷 A/B、常驻 ABBA 和原生对照。此组不产生候选晋级。请核对真实环境、制品和合同后再启动新活动。端到端预算沿用已有项目与计费前缀。

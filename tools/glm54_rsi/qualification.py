@@ -81,15 +81,18 @@ def diagnostic(delta,gold):
 
 def verify(group,gold,repo,bins):
     delta,=group.glob("delta.*")
-    hot,=group.glob("hot.*")
-    require((hot/"audited").exists() and read(hot/"hot-audit.json")["hot"],"hot validation missing")
-    controls=[bind_run(x,repo,bins) for x in [hot,delta]]
-    require(controls[0]==controls[1],"different hot and diagnostic code")
+    limited=(group/"scope").exists() and (group/"scope").read_text().strip()=="delta"
+    controls=[bind_run(delta,repo,bins)]
+    hot=None
+    if not limited:
+        hot,=group.glob("hot.*")
+        require((hot/"audited").exists() and read(hot/"hot-audit.json")["hot"],"hot validation missing")
+        require(bind_run(hot,repo,bins)==controls[0],"different hot and diagnostic code")
     sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"benchmarks/glm54/full"))
     from audit_semantics import verify_schedule
     plan=(group/"plan").read_text().strip()
     queues=verify_schedule(delta,plan,diagnostic=True)
-    result=dict(checked_rank_rounds=diagnostic(delta,gold),control=controls[0],hot=str(hot),plan=plan,queues=queues)
+    result=dict(checked_rank_rounds=diagnostic(delta,gold),control=controls[0],hot=str(hot) if hot else None,plan=plan,queues=queues)
     if (bins/"examples/operators/glm54_combine_shared_add/glm54_combine_shared_add.o").exists():
         from device_sample import audit
         result["dispatch"]=[audit(delta,i) for i in range(8)]

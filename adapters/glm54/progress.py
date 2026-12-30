@@ -19,7 +19,7 @@ class ProgressReader:
 
     def poll(self,job,ledger):
         if not self.c.config.get("observe_progress") or not re.search(
-                r"-(screen|confirm|final|pair|restore-pair|calibration)(?:-|$)",job.get("task_key","")):
+                r"-(screen|confirm|final|pair|restore-pair|calibration|batch|pilot)(?:-|$)",job.get("task_key","")):
             return
         if job["status"] not in {"running","done"} or not self.lock.acquire(False):
             return

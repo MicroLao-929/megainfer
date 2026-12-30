@@ -129,6 +129,18 @@ class Pool(Dispatch):
     def attempts(self,reservation):
         return [r for r in self.snapshot(False)["attempts"] if r["reservation_id"]==reservation]
 
+    def withdraw_waiting(self,reservation,task_key,attempts,revision,request_id):
+        """No fallback to the unguarded interrupt operation."""
+        job=self.status(reservation)
+        if job["task_key"]!=task_key or not task_key.startswith(self.prefix):
+            raise Blocked("wrong reservation scope")
+        result=json.loads(self.invoke("-CancelIfQueued",reservation,"-TaskKey",task_key,
+            "-Project",self.project,"-ExpectedAttempts",str(attempts),"-QueueRevision",
+            str(revision),"-RequestId",request_id))
+        if result["id"]!=reservation or result["request_id"]!=request_id:
+            raise Blocked("withdrawal receipt mismatch")
+        return result
+
     def cancel(self,reservation):
         self.status(reservation)
         return self.invoke("-ReservationCancel",reservation)

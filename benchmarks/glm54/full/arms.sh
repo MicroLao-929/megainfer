@@ -12,7 +12,7 @@ echo "GLM_SET $group"
 cd "$group"
 printf '%s\n' "$NPU_POOL_HOST" > host
 printf '%s\n' "${NPU_POOL_RESERVATION_ID:-unknown}" "${NPU_POOL_ATTEMPT:-unknown}" > receipt
-arm=0
+arm=${GLM_ARM_OFFSET:-0}
 while (( $# )); do
     (( $# >= 4 ))
     kind=$1; repo=$(realpath "$2"); bins=$(realpath "$3"); plan=$4; shift 4
@@ -22,7 +22,7 @@ while (( $# )); do
     case "$plan" in
       base+on|stagger+on) mode=on; plan=${plan%+on}
         : "${NPU_POOL_RESERVATION_ID:?}" "${NPU_POOL_ATTEMPT:?}"
-        export GLM_RSI_PROGRESS_FILE="$out/progress-${NPU_POOL_RESERVATION_ID}-${NPU_POOL_ATTEMPT}.jsonl";;
+        export GLM_RSI_PROGRESS_FILE="${GLM_PROGRESS_PARENT:-$out}/progress-${NPU_POOL_RESERVATION_ID}-${NPU_POOL_ATTEMPT}.jsonl";;
       base|stagger) ;;
       *) exit 2;;
     esac

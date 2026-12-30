@@ -65,6 +65,18 @@ def serve(worker, audit, args, inputs):
     output = args.out
     rank = args.rank
     serial = 0
+    resident=None
+    if os.environ.get("GLM_RESIDENT_SPEC"):
+        from activation import Activations
+        resident=Activations(worker,audit,output,inputs)
+    def boundary(index):
+        nonlocal output,serial
+        if not resident:raise ValueError("not a resident service")
+        if index==-2:
+            resident.finish()
+        else:
+            output=resident.begin(-index-2)
+            serial=0
     port = int(os.environ["GLM_HTTP_PORT"])
     def order(command=None):
         index=channel.order(command)
@@ -87,7 +99,11 @@ def serve(worker, audit, args, inputs):
             stream.finish(len(prompt),reply["token_ids"])
         # Keep post-request auditing outside the client token window.
         audit.record()
-        if serial==0:
+        if resident:
+            if not resident.active:raise RuntimeError("no active measurement")
+            reply.update(global_serial=resident.cursor.record(reply["submissions"]),
+                         epoch=resident.engine.epoch,arm_seq=resident.cursor.arm)
+        if not resident and serial==0:
             from service_identity import capture
             capture(worker,output)
         reply.update(index=index,mtp=7,input_digest=to_digest(prompt),serial=serial,
@@ -104,7 +120,11 @@ def serve(worker, audit, args, inputs):
             i=order()
             if i==-1:
                 break
-            run(i)
+            if i < -1:
+                boundary(i)
+            else:
+                run(i)
+        if resident:resident.close()
         return
     tokenizer=Tokenizer.from_file(str(Path(os.environ["WEIGHT"])/"tokenizer.json"))
     textmap={json.loads(line)["prompt"]:i for i,line in enumerate((output/"glm.jsonl").read_text().splitlines())}
@@ -131,6 +151,14 @@ def serve(worker, audit, args, inputs):
             if n<=0 or n>2**20:
                 return self.send_error(400)
             req=json.loads(self.rfile.read(n))
+            if self.path=="/arm" and resident:
+                if req.get("contract")!=resident.spec["contract_id"]:
+                    return self.send_error(403)
+                command=req["command"]
+                if not isinstance(command,int) or not -77<=command<=-2:
+                    return self.send_error(400)
+                boundary(order(command))
+                return self.reply(dict(arm=resident.cursor.arm,epoch=resident.engine.epoch))
             if self.path=="/shutdown":
                 self.server.ending=True
                 return self.reply(dict(done=True))
@@ -166,3 +194,4 @@ def serve(worker, audit, args, inputs):
         while not svc.ending:
             svc.handle_request()
     order(-1)
+    if resident:resident.close()

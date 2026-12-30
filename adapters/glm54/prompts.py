@@ -24,6 +24,8 @@ memory traffic and scheduling. End-to-end opportunities including prefill, draft
 communication, host and BlockRT runtime are all in scope. Do not repeat rejected candidates.
 An optional change to model/schedule.json with exactly {"queue":"stagger"} or {"queue":"base"}
 selects that physical schedule. Absence means base. Use an add when absent, edit or delete when present.
+For a registered T8 assembly switch use model/assembly.json containing only {"assembly":"stack"}
+or {"assembly":"cat"}. Missing means cat. These and schedule changes are independently evaluated.
 Keep schedule and code hypotheses separate. Never infer a gain from a queue change alone.
 Respect measured versus modeled evidence. If simulation lacks evidence, use direct reasoning.
 A reviewed fusion signature glm54_combine_shared_add(expanded, prob, shared) may replace

@@ -17,10 +17,12 @@ run=$(mktemp -d "$out/set.XXXXXXXX")
 echo "GLM_VALIDATION $run"
 printf '%s\n' "$NPU_POOL_HOST" > "$run/host"
 printf '%s\n' "$NPU_POOL_RESERVATION_ID" "$NPU_POOL_ATTEMPT" > "$run/receipt"
+export GLM_RSI_PROJECT="$repo"
 export GLM_SHMEM_LIB="$fx/libglm54_shmem.so"
 export GLM_HOT_STRATEGY="$policy" GLM54_QUEUE_PLAN=base
 kinds=(hot delta)
-if [[ ${10:-} == sample ]];then kinds=(delta);fi
+if [[ ${10:-} == sample || ${10:-} == delta-only ]];then kinds=(delta);fi
+if [[ ${10:-} == delta-only ]];then echo "delta" > "$run/scope";fi
 for kind in "${kinds[@]}";do
     export GLM_RSI_MODE="$kind"
     if [[ "$kind" == delta ]];then

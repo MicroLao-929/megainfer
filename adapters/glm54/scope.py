@@ -104,6 +104,10 @@ def review(patch,content):
                         for token in ("glm54_shared_add","glm54_combine"))
             if removed and "glm54_combine_shared_add" not in source:
                 raise ValueError("needs independent proof for this new fusion")
+        if name=="model/assembly.json":
+            from .admission import descriptor
+            if descriptor(new,"base")==descriptor(old,"base"):
+                raise ValueError("unchanged assembly")
         if name==PLAN_FILE:
             if queue_plan(new)==queue_plan(old):
                 raise ValueError("unchanged queue plan")

@@ -68,7 +68,7 @@ export LD_LIBRARY_PATH="$MEGA_KERNEL_HOME/lib:$SHMEM_HOME_PATH/shmem/lib:$LD_LIB
 export LD_PRELOAD="$MEGA_KERNEL_HOME/lib/libmk_capture.so${LD_PRELOAD:+:$LD_PRELOAD}"
 export PATH="/usr/bin:$PATH"
 export GLM_INSPECT=target
-if [[ ${GLM_RSI_MODE:-} == hot ]];then
+if [[ ${GLM_RSI_MODE:-} == hot || -n ${GLM_RESIDENT_SPEC:-} ]];then
     cp "$reference/c1.json" "$run/reference.json"
     if [[ -n ${GLM_HOT_STRATEGY:-} ]];then cp "$GLM_HOT_STRATEGY" "$run/strategy.json";fi
 fi
@@ -93,6 +93,13 @@ run_target() {
             sleep 3
         done
         test -s listening
+        if [[ -n ${GLM_RESIDENT_SPEC:-} ]];then
+            printf '%s\n' "$run" > "$GLM_RESIDENT_HOME/service"
+            wait "$pid"
+            trap - EXIT
+            date -Is >complete
+            return
+        fi
         if [[ "$kind" == stream_probe ]];then
             "$PY" -B source/stream_check.py "$base" "$run" "$data"
         else
