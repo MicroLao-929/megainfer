@@ -213,3 +213,18 @@ class Segments(unittest.TestCase):
             atomic(group/"units.json",units)
             with self.assertRaisesRegex(ValueError,"non-contiguous resident arm"):
                 batch.check_batch(cfg,group,job)
+
+
+    def test_catalog_and_read_sources_survive_anchor_dispatch(self):
+        ws=batch.ws
+        source=self.home/"kernel.py"
+        source.write_text("source")
+        args=dict(dest=str(self.home),pins={".":"test"})
+        with patch.object(ws,"where",return_value=self.home), \
+             patch.object(ws,"revisions",return_value=args["pins"]), \
+             patch.object(ws.scope,"catalog",return_value=["kernel.py"]), \
+             patch.object(ws.scope,"location",return_value=source):
+            files=ws.main(dict(args,action="catalog"))
+            self.assertEqual(files,["kernel.py"])
+            data=ws.main(dict(args,action="read_sources",files=files))
+            self.assertEqual(data["kernel.py"]["content"],"source")

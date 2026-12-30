@@ -340,11 +340,11 @@ def main(payload):
         part=payload["part"]
         result=payload["item"]
         verified=check_segment(part,group,payload["job"])
-        scope=verified["environment"]
+        environment=verified["environment"]
         anchor=result["anchor"]
-        require(verified["rows"]==[anchor["native"]] and anchor["scope"]==digest(scope)
-                and all(r["host"]==scope["host"] for r in result["rows"]),"invalid native anchor")
-        return save_anchor(part["contract"],scope,result,anchor,payload["job"]["id"])
+        require(verified["rows"]==[anchor["native"]] and anchor["scope"]==digest(environment)
+                and all(r["host"]==environment["host"] for r in result["rows"]),"invalid native anchor")
+        return save_anchor(part["contract"],environment,result,anchor,payload["job"]["id"])
     if action=="adaptive_report":
         from batch import check_batch
         return check_batch(payload["contract"],Path(payload["group"]),payload["job"])
