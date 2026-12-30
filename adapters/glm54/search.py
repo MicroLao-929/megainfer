@@ -48,6 +48,8 @@ def contract(c,items,mode,*,pilot=False):
              observe=c.config["observe_progress"],out=c.prefix+"/experiments",
              activity=c.config["campaign"],index=c.state["round"]+1,
              **{k:c.config[k] for k in ("gold","deployment","artifacts","shmem")})
+    if c.config.get("fast_screen") and not pilot:
+        job["quick_gate"]=dict(version=1,reject_bp=c.config.get("screen_reject_bp",0))
     return policy.freeze(job)
 
 
@@ -61,6 +63,8 @@ def submit(c,doc,d,label,minutes):
     from hybridrsi.scheduler.segments import group_or_parts
     from . import segments
     first=[[0,"cold",False]] if doc["commission"] else [[i,doc["mode"],False] for i in (0,1)]
+    if doc.get("quick_gate"):
+        return segments.run_batch(c,doc,d,label)
     job=group_or_parts(c.pool,label,minutes,cmd,keep=c.reserve,
                        segment_minutes=segments.estimate(c,first),
                        started=lambda rid:c.save("measuring",current=rid))
@@ -321,10 +325,18 @@ def advance(c):
                      parent=patch["parent"],tested=item["pins"]["."],proposal=proposal["identity"],
                      status=status,eligible=True,promote=promote)
         sample=dict(rows=rows,policy=doc["policy"],anchor=x["anchor"])
+        if x.get("parts"):sample["parts"]=x["parts"]
+        if x.get("quick"):
+            summary=x["quick"]
+            immutable(d/"quick.json",summary)
+            event("quick_screen",dict(gain=summary["verdict"]["gain"],request_count=4,
+                   action=summary["verdict"]["action"],verified=True,
+                   source_digest=digest(summary),proposal_id=proposal["identity"]),idx)
         immutable(d/"decision.json",verdict)
         immutable(d/"sample.json",sample)
         event("experiment_summary",dict(**round_measurement(verdict,sample),status=status,
              promoted=promote,commit=verdict["tested"],files=[e["file"] for e in patch["edits"]],
+             metric_scope=v.get("scope","full"),request_count=4 if v.get("scope")=="screen" else 16,
              mode=doc["mode"],risk=item["risk"],threshold_bp=v["threshold_bp"],gains=v["gains"],
              file=patch["file"],members=patch.get("members",[]),attempt_count=job["attempts"],
              lease_seconds=sum(costs),actual_change=patch["explanation"],hypothesis=patch["why"],decision_reason=status,

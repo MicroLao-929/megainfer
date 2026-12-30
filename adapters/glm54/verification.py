@@ -29,27 +29,36 @@ def native_identity(folder):
     return digest([PROTOCOL,prompts,[x["ids"] for x in reference]])
 
 
-def evidence(folder, reference, role, fingerprint, host, lease):
+def evidence(folder, reference, role, fingerprint, host, lease, *, cases=None, wire_source=None):
     """Bind per-request accuracy and raw client measurements to a specific cold arm."""
     folder=Path(folder)
     require(role in {"native","incumbent","candidate"} and bool(host and lease and fingerprint),"missing tag")
-    require(native_identity(folder)==native_identity(reference),"tokens differ from 1K reference")
+    if cases is not None:
+        from benchmarks.glm54.full.official import SCREEN, read_report
+        require(role!="native" and tuple(cases)==SCREEN,"unregistered search sample")
+        read_report(folder,cases)
+    else:
+        require(role!="native" or wire_source is None,"native requires independent C1")
+    count=len(cases) if cases else 16
+    half=count//2
+    require(native_identity(wire_source or folder)==native_identity(reference),"tokens differ from 1K reference")
+    require(read(folder/"inputs.json")==read(Path(reference)/"inputs.json"),"current inputs changed")
     raw=read(folder/"official.json")
-    require(raw["completed"]==16 and raw["failed"]==0 and raw["output_lens"]==[1024]*16
-            and raw["input_lens"]==PROTOCOL["lengths"] and raw["max_concurrency"]==1,"benchmark shape")
+    require(raw["completed"]==count and raw["failed"]==0 and raw["output_lens"]==[1024]*count
+            and raw["input_lens"]==[512]*half+[2048]*half and raw["max_concurrency"]==1,"benchmark shape")
     ttft=[f*1000 for f in raw["ttfts"]]
     latency=raw.get("latencies") or [f+sum(g) for f,g in zip(raw["ttfts"],raw["itls"],strict=True)]
     tpot=[(v*1000-f)/1023 for v,f in zip(latency,ttft,strict=True)]
-    require(len(tpot)==16 and all(math.isfinite(v) and v>0 for v in ttft+tpot),"invalid observations")
+    require(len(tpot)==count and all(math.isfinite(v) and v>0 for v in ttft+tpot),"invalid observations")
     for key,series in [("ttft",ttft),("tpot",tpot)]:
         require(abs(mean(series)-raw["mean_"+key+"_ms"])<.01,"clock or denominator changed")
     if role!="native":
         audit=read(folder/"stream-audit.json")
         require((folder/"audited").is_file() and audit["acceptance"] is True and
-                audit["exact_tokens"]==16384 and [x["rank"] for x in audit["ranks"]]==list(range(8)),
+                audit["exact_tokens"]==count*1024 and [x["rank"] for x in audit["ranks"]]==list(range(8)),
                 "no full service proof")
         require(len({x["replays"] for x in audit["ranks"]})==1 and
                 all(x["weight_views"]>0 and x["replays"]>0 for x in audit["ranks"]),"rank coverage")
     return dict(fingerprint=fingerprint,arm=str(folder.resolve()),role=role,host=host,lease=lease,
                 dataset=native_identity(reference),tpot_ms=mean(tpot),ttft_ms=mean(ttft),
-                p95_ms=max(tpot),short_ms=mean(tpot[:8]),long_ms=mean(tpot[8:]),verified=True)
+                p95_ms=max(tpot),short_ms=mean(tpot[:half]),long_ms=mean(tpot[half:]),verified=True)

@@ -23,7 +23,7 @@ from adapters.glm54 import admission
 from adapters.glm54.verification import PROTOCOL, native_identity, evidence
 from audit_semantics import validate_load
 from audit_stream import verify, check_wire
-from official import read_report
+from official import read_report, FULL, SCREEN
 from verify import post
 
 
@@ -80,7 +80,50 @@ def validate_version(item):
     return repo
 
 
-def hot_compatible(a,b):
+def variant_of(spec,version):
+    v=dict(version["binding"]["variant"])
+    if spec.get("rebuild"):
+        v["builder"]=version["binding"]["recipe"]
+        require(v["builder"],"unregistered recipe")
+    return v
+
+
+def workspace_receipt(log,session,*,closed):
+    """Pair the managed pools by graph, pointer, and planned byte count."""
+    entries=re.findall(r"MK_WORKSPACE (\d+) (allocate|release) (persistent|recyclable) (\d+) (\d+) (-?\d+)",log)
+    summary={}
+    for kind in ("persistent","recyclable"):
+        calls=[(action,int(size),int(ptr),int(rc)) for gid,action,pool,size,ptr,rc in entries
+               if int(gid)==session and pool==kind]
+        require([x[0] for x in calls]==(["allocate","release"] if closed else ["allocate"]),
+                "workspace lifetime mismatch")
+        _,size,ptr,rc=calls[0]
+        require((size>0)==(ptr!=0) and rc==0,"invalid pool allocation")
+        if closed:require(calls[1][1:]==(size,ptr,0),"workspace release mismatch")
+        summary[kind]=size
+    return summary
+
+
+def validate_recipe(folder,service,version,act,identity,queue,upload):
+    from graph_recipes import SOURCES,signature,ALLOWED
+    key=act["builder"]
+    require(key and key==act["variant"]["builder"]==version["binding"]["recipe"]
+            and act["mk_revision"]==version["pins"]["3rdparty/megakernel"],"wrong builder receipt")
+    files=[(service/"source"/"recipes"/key/n).read_bytes() for n in SOURCES]
+    require(signature(files)==key,"builder snapshot changed")
+    hashes=tuple(hashlib.sha256(x).hexdigest() for x in files)
+    idx=ALLOWED.index(hashes)
+    expected=[("38abcd9942eb73f9c029fe96f0fdac4a666cba4dd39e571f679d70bce02d2348",
+               "2ee12b842fb8da38","9356aa182c491bd8"),
+              ("5254e40ec0f6b15536b566ee9f7b0beecf19ca0b4f49b28c1478a647ec0e08f4",
+               "c6a9fe0584c720d4","6563611ddb8612b6")][idx]
+    edges=hashlib.sha256(json.dumps(identity["capture_edges"],separators=(",",":")).encode()).hexdigest()
+    require((edges,queue,upload)==expected and len(identity["capture_edges"])==3267,
+            "hot graph differs from audited cold graph")
+    return edges
+
+
+def hot_compatible(a,b,*,rebuild=False):
     if a["bins"]!=b["bins"] or a["binding"]["manifest"]!=b["binding"]["manifest"]:
         return False
     parent=a["pins"]["."]
@@ -88,6 +131,19 @@ def hot_compatible(a,b):
     if ws.git(root,"rev-parse","HEAD^")!=parent:
         return False
     changed=ws.git(root,"diff","--name-only",parent,"HEAD").splitlines()
+    if rebuild:
+        from graph_recipes import FOLDER,recipe_id
+        key="3rdparty/megakernel"
+        old=a["binding"].get("recipe")
+        new=b["binding"].get("recipe")
+        if not old or not new or old==new or changed!=[key]:return False
+        if old!=recipe_id(a["repo"]) or new!=recipe_id(b["repo"]):return False
+        sub=root/key
+        if ws.git(sub,"rev-parse","HEAD^")!=a["pins"][key]:return False
+        rel=FOLDER.relative_to(key)
+        return (set(ws.git(sub,"diff","--name-only",a["pins"][key],"HEAD").splitlines())==
+                {str(rel/"dense.py"),str(rel/"moe.py")} and
+                a["binding"]["variant"]==b["binding"]["variant"]=={"queue":"base","python":"cat"})
     return (bool(changed) and set(changed)<={"models/glm54/assembly.json","models/glm54/schedule.json"}
             and a["binding"]["variant"]!=b["binding"]["variant"])
 
@@ -117,8 +173,11 @@ def physical(folder,service,plan,variant,slot,seq,contract,prior,precision):
                     for x in a["checks"]),"wrong quick-check tokens")
         require(a['probe_replays']==sum(x['replays'] for x in a["checks"]),"trial replay mismatch")
         if previous:
-            require((a["session"]!=previous["session"])==(variant['queue']!=previous["variant"]["queue"]),
+            need_build=(variant["queue"]!=previous["variant"]["queue"] or
+                        variant.get("builder")!=previous["variant"].get("builder"))
+            require((a["session"]!=previous["session"])==need_build,
                     "unexpected resident session replacement")
+            require(a.get("kv") and a["kv"]==previous["kv"],"KV binding drift")
             require(a["resident"]==previous['resident'] and a["weight_id"]==previous["weight_id"]
                     and a["serial_base"]==previous["end"]["serial"],"resident or serial changed")
             require(a["generation"]==previous["generation"]+int(changed),"missing generation")
@@ -137,6 +196,12 @@ def physical(folder,service,plan,variant,slot,seq,contract,prior,precision):
         if ix:
             old=chunks[ix-1]
             require("GLM_RETIRED "+old[1]+" 0" in log[old.end():hit.start()],"prior graph still resident")
+        if contract.get("rebuild"):
+            identity=get(folder/f"identity-{rank}.json")
+            validate_recipe(folder,service,version,a,identity,hit[3],upload[0])
+            require(a.get("kv") and (not changed or a["compiled"]),"unverified graph transition")
+            workspace_receipt(log,a["session"],closed=("GLM_RETIRED "+str(a["session"])+" 0") in log)
+            if previous and changed:workspace_receipt(log,previous["session"],closed=True)
         objects=validate_load(log,Path(version["bins"]),["glm54_shared_add"])
         require(objects["glm54_shared_add"]["registered_sha256"]==a["device_obj"],"wrong object")
         results.append(dict(rank=rank,plan=plan,queue=hit[3],upload=upload[0],tiles=int(hit[4]),objects=objects))
@@ -151,11 +216,12 @@ def hot_row(folder,service,unit,contract,prior,precision):
     item=([contract["current"]]+contract["candidates"])[slot]
     actual=contract["current"]
     gold=Path(contract["gold"])
-    report=verify(folder,gold,resident=True,precision=precision)
+    cases=search_cases(contract) or FULL
+    report=verify(folder,gold,resident=True,precision=precision,cases=cases)
     build=ws.bind_run(folder,Path(actual["repo"]),Path(actual["bins"]))
-    queues=physical(folder,service,item["plan"],item["binding"]["variant"],slot,seq,contract,prior,precision)
-    require(report["exact_tokens"]==16384 and len(report["ranks"])==8,"incomplete resident evidence")
-    time_report=read_report(folder)
+    queues=physical(folder,service,item["plan"],variant_of(contract,item),slot,seq,contract,prior,precision)
+    require(report["exact_tokens"]==len(cases)*1024 and len(report["ranks"])==8,"incomplete resident evidence")
+    time_report=read_report(folder,cases)
     raw=get(folder/"official.json")
     require(abs(raw["mean_tpot_ms"]-time_report["tpot_ms"]["mean"])<.01 and
             abs(raw["mean_ttft_ms"]-time_report["ttft_ms"]["mean"])<.01,"timing mismatch")
@@ -187,24 +253,50 @@ def arm_record(folder,gr,contract,unit,prior):
     else:
         group=single(gr/f"cold-{seq:02d}","set.*")
         version=item["pins"]["."] if role!="native" else "native"
-        row,=ws.pair_report(group,gold,[role],[version])
+        cases=search_cases(contract) if role!="native" else None
+        proof=unit.get("reuse")
+        source=Path(proof["arm"]) if proof else None
+        row,=ws.pair_report(group,gold,[role],[version],cases=cases,wire_source=source)
         if role!="native":
-            require(verify(folder,gold)==get(folder/"stream-audit.json"),"cold audit mismatch")
+            audited=verify(folder,gold,cases=cases or FULL,precision=unit["precision"],wire_source=source)
+            require(audited==get(folder/"stream-audit.json"),"cold audit mismatch")
         require(row["arm"]==str(folder) and row["host"]==host and row["lease"]==lease,"wrong cold receipt")
         row["timing_sha"]=ws.sha(folder/"official.json")
         if role!="native":
             require(row["plan"]==item["plan"] and row["build"]["manifest"]==item["binding"]["manifest"],"cold plan drift")
     require(row["dataset"]==contract["dataset"],"wrong sample")
+    if role!="native" and contract.get("quick_gate"):
+        row.update(precision=unit["precision"],reuse=unit.get("reuse"))
+    if search_cases(contract):
+        if role=="native":
+            raw=get(folder/"official.json")
+            lat=raw.get("latencies") or [t+sum(l) for t,l in zip(raw["ttfts"],raw["itls"],strict=True)]
+            row.update(screen_ttft_ms=mean(raw["ttfts"][i]*1000 for i in SCREEN),
+                       screen_tpot_ms=mean((lat[i]-raw["ttfts"][i])*1000/1023 for i in SCREEN))
+        else:
+            timing=read_report(folder,SCREEN)["tpot_ms"]
+            row.update(cases=list(SCREEN),short_ms=timing["in512"],long_ms=timing["in2048"],
+                       precision=unit["precision"],reuse=unit.get("reuse"))
     row.update(mode=mode,arm_id=lease+"-"+str(seq),sequence=seq,contract_id=contract["contract_id"],
                measurement_id=digest([row["timing_sha"],row.get("stream_sha")]),
                start_ns=unit["start_ns"],end_ns=unit["end_ns"])
     return row
 
 
+def search_cases(spec):
+    if "screen" not in spec:return None
+    require(not spec.get("commission") and spec["screen"]==list(SCREEN),"invalid search cases")
+    return spec["screen"]
+
+
 def launch_env(contract,seq):
     env=dict(os.environ,GLM_RSI_ARM=str(seq),GLM_ARM_OFFSET=str(seq-1),
              GLM_PROGRESS_PARENT=contract["out"],GLM_RSI_ROLE="stream",
              GLM_RSI_OBSERVE="on" if contract["observe"] else "off")
+    env.pop("GLM_RSI_WIRE_SOURCE",None)
+    env.pop("MK_RELEASE_SESSION_WORKSPACE",None)
+    if contract.get("rebuild"):env["MK_RELEASE_SESSION_WORKSPACE"]="1"
+    env["GLM_RSI_SEARCH_COUNT"]=str(len(search_cases(contract) or FULL))
     if contract["observe"]:
         env["GLM_RSI_PROGRESS_FILE"]=str(Path(contract["out"])/
             ("progress-"+env["NPU_POOL_RESERVATION_ID"]+"-"+env["NPU_POOL_ATTEMPT"]+".jsonl"))
@@ -225,8 +317,9 @@ class Resident:
         live.mkdir()
         versions=[contract["current"],*contract["candidates"]]
         config=live/"allowed.json"
-        atomic(config,dict(contract_id=contract["contract_id"],variants=[
-            dict(version=x["pins"]["."],variant=x["binding"]["variant"]) for x in versions]))
+        atomic(config,dict(contract_id=contract["contract_id"],rebuild=bool(contract.get("rebuild")),variants=[
+            dict(version=x["pins"]["."],mk_revision=x["pins"].get("3rdparty/megakernel"),
+                 repo=x["repo"],variant=variant_of(contract,x)) for x in versions]))
         env=dict(launch_env(contract,1),GLM_RESIDENT_SPEC=str(config),GLM_RESIDENT_HOME=str(live))
         self.process=subprocess.Popen(launch_args(contract,versions[0],live),env=env)
         self.base=None
@@ -262,7 +355,7 @@ class Resident:
                 str(folder/"inputs.json"),str(folder/"c1.json"),"--check-text",str(folder/"glm.jsonl")],
                 env=env,check=True)
             check_wire(folder,Path(self.spec["gold"]))
-        subprocess.run(["bash",str(BENCH/"official.sh"),self.base,str(folder)],env=env,check=True)
+        subprocess.run(["bash",str(BENCH/"official.sh"),self.base,str(folder),env["GLM_RSI_SEARCH_COUNT"]],env=env,check=True)
         require(self.command(-2)["arm"]==seq,"missing seal")
         (folder/"complete").touch()
         return folder
@@ -284,35 +377,60 @@ class Resident:
 
 def paths(spec):
     require(native_identity(Path(spec["gold"]))==spec["dataset"],"reference drift")
+    search_cases(spec)
     versions=[spec["current"],*spec["candidates"]]
     for v in versions:validate_version(v)
     require(spec["mode"] in ("cold","resident"),"unexpected execution mode")
     if spec["mode"]=="resident":
-        require(all(hot_compatible(versions[0],v) for v in versions[1:]),"unregistered resident change")
+        require(all(hot_compatible(versions[0],v,rebuild=bool(spec.get("rebuild"))) for v in versions[1:]),"unregistered resident change")
     return versions
+
+
+def precision_key(spec,scope,version):
+    return digest([scope,version["pins"],version["binding"],spec["mode"],bool(spec.get("rebuild")),"wire-v2-16x1024"])
+
+
+def wire_receipt(spec,scope,version,folder):
+    return dict(key=precision_key(spec,scope,version),arm=str(folder),
+                ids=ws.sha(folder/"c1.json"),audit=ws.sha(folder/"stream-audit.json"))
 
 
 def precision_ref(spec,scope,version):
     if not scope.get("complete"):return None
-    key=digest([scope,version["pins"],version["binding"]])
+    key=precision_key(spec,scope,version)
     path=Path(spec["out"])/"precision"/(key+".json")
     try:
         proof=get(path)
         if not proof or proof["key"]!=key:return None
         folder=Path(proof["arm"])
         require(folder.resolve().is_relative_to(Path(spec["out"]).resolve()),"external reference")
-        require(ws.sha(folder/"c1.json")==proof["ids"] and
-                ws.sha(folder/"stream-audit.json")==proof["audit"] and
-                get(folder/"stream-audit.json")["exact_tokens"]==16384,"invalid precision evidence")
+        root=Path(spec["out"]).resolve()
+        rel=folder.resolve().relative_to(root)
+        require(rel.parts[0].startswith("set."),"invalid source group")
+        group=root/rel.parts[0]
+        original=get(group/"contract.json")
+        adaptive.verify(original)
+        require((group/"complete").is_file() and (folder/"complete").is_file() and
+                digest(get(group/"environment.json"))==digest(scope) and
+                original["dataset"]==spec["dataset"] and original["mode"]==spec["mode"],
+                "foreign precision group")
+        unit,=[u for u in get(group/"units.json") if u["path"]==str(folder)]
+        bound=[original["current"],*original["candidates"]][unit["slot"]]
+        require(unit["precision"] and not unit.get("reuse") and unit["role"]!="native" and
+                bound["pins"]==version["pins"] and bound["binding"]==version["binding"],
+                "unbound precision result")
+        require(proof==wire_receipt(spec,scope,version,folder) and
+                get(folder/"stream-audit.json")["exact_tokens"]==1024*len(search_cases(original) or FULL),
+                "invalid precision evidence")
         check_wire(folder,Path(spec["gold"]))
         return proof
-    except (OSError,KeyError,TypeError,ValueError):
+    except (OSError,KeyError,TypeError,IndexError,ValueError):
         return None
 
 
 def native_cache(spec,scope,baseline):
     if not scope["complete"]:return None
-    path=Path(spec["out"])/"anchors"/digest(scope)/baseline["fingerprint"]
+    path=Path(spec["out"])/"anchors"/digest([scope,search_cases(spec)])/baseline["fingerprint"]
     raw=next((get(f) for f in sorted(path.glob("*.json"),reverse=True)),None)
     if not raw or not admission.environment_compatible(raw,scope,baseline):return None
     anchor=raw["native"]
@@ -343,7 +461,7 @@ def complete_item(index,decision,rows,scope,anchor):
 def sealed_prefix(spec, group, attempt):
     """Only self-contained, fully audited cold losses can survive a preemption.
     A resident group that has no retirement evidence is never spliced."""
-    if spec.get("commission") or spec["mode"]!="cold" or int(attempt)<=1:return []
+    if spec.get("commission") or search_cases(spec) or spec["mode"]!="cold" or int(attempt)<=1:return []
     out=Path(spec["out"])
     rid=(group/"receipt").read_text().splitlines()[0]
     retained=[]
@@ -400,6 +518,7 @@ def execute(spec):
     units=[]
     prior={}
     done=set()
+    wires={}
     results=[] if part else sealed_prefix(spec,group,attempt)
     skipped=len(results)
     calibration=[]
@@ -409,8 +528,15 @@ def execute(spec):
         seq=len(units)+1
         role="native" if native else "candidate" if slot else "incumbent"
         start=time.perf_counter_ns()
-        proof=precision_ref(spec,scope,versions[slot]) if mode=="resident" and not spec.get("commission") and slot not in done else None
-        precision=mode=="cold" or (slot not in done and not proof)
+        proof=None
+        if not native and not spec.get("commission") and not spec.get("graph_probe"):
+            if mode=="cold" and (search_cases(spec) or spec.get("quick_gate")):
+                proof=wires.get(slot) or precision_ref(spec,scope,versions[slot])
+            elif mode=="resident" and slot not in done:
+                proof=precision_ref(spec,scope,versions[slot])
+        if part and str(slot) in part.get("required_proofs",{}) and slot not in done:
+            require(proof and digest(proof)==part["required_proofs"][str(slot)],"scheduled wire proof is no longer valid")
+        precision=not proof and (mode=="cold" or slot not in done)
         if mode=="resident":
             if resident is None:resident=Resident(spec,group)
             # The process-local cursor starts at one after any cold controls.
@@ -421,13 +547,18 @@ def execute(spec):
         else:
             sub=group/f"cold-{seq:02d}"
             sub.mkdir()
-            subprocess.run(launch_args(spec,versions[slot],sub,native),env=launch_env(spec,seq),check=True)
+            child=launch_env(spec,seq)
+            if native:child["GLM_RSI_SEARCH_COUNT"]="16"
+            if proof:child["GLM_RSI_WIRE_SOURCE"]=proof["arm"]
+            subprocess.run(launch_args(spec,versions[slot],sub,native),env=child,check=True)
             folder=single(sub,"set.*/native-tp8.*" if native else "set.*/stream.*")
         unit=dict(slot=slot,role=role,sequence=seq,path=str(folder),mode=mode,
                   precision=precision,reuse=proof,start_ns=start,end_ns=time.perf_counter_ns())
         if mode=="resident" and local!=seq:
             unit["resident_sequence"]=local
         row=arm_record(folder,group,spec,unit,prior)
+        if mode=="cold" and not native and search_cases(spec) and scope.get("complete"):
+            wires[slot]=proof or wire_receipt(spec,scope,versions[slot],folder)
         units.append(unit)
         atomic(group/"units.json",units)
         print("ADAPTIVE_ARM",seq,slot,role,mode,round(row["tpot_ms"],4),flush=True)
@@ -497,6 +628,14 @@ def validate_steps(part):
     a,b=[0,spec["mode"],False],[i,spec["mode"],False]
     n=[0,"cold",True]
     allowed=[[n],[a,b],[b,a]]
+    if spec.get("graph_probe"):
+        require(search_cases(spec) and spec.get("rebuild") and len(spec["candidates"])==1
+                and not part.get("final") and spec["mode"]=="resident" and part["steps"]==[a,b,a],
+                "incomplete graph commissioning")
+        return
+    if search_cases(spec):
+        require(not part.get("final") and part["steps"]==[a,b],"screen cannot certify")
+        allowed=[[a,b]]
     if spec.get("commission"):
         require(spec["mode"]=="resident" and len(spec["candidates"])==1,"wrong pilot")
         allowed=[[[0,"cold",False]],[[1,"cold",False]],[a,b,b,a],[n]]
@@ -535,6 +674,7 @@ def read_units(contract,group,job,part=None):
     prior={}
     seen=set()
     warmed=set()
+    wires={}
     rows=[]
     last=0
     local=0
@@ -556,8 +696,18 @@ def read_units(contract,group,job,part=None):
                 require(u["precision"]==(slot not in warmed),"missing first activation precision")
             warmed.add(slot)
         else:
-            require(u["mode"]=="cold" and u["precision"],"unexpected mode")
+            require(u["mode"]=="cold","unexpected mode")
+            if u.get("reuse"):
+                require((search_cases(spec) or spec.get("quick_gate")) and not u["precision"] and u["role"]!="native" and
+                        u["reuse"]==(wires.get(slot) or precision_ref(spec,scope,versions[slot])),
+                        "invalid cold precision reuse")
+            else:require(u["precision"],"missing cold precision")
+        if part and str(slot) in part.get("required_proofs",{}) and u["role"]!="native" and not any(
+                old["slot"]==slot for old in units[:seq-1]):
+            require(u.get("reuse") and digest(u["reuse"])==part["required_proofs"][str(slot)],"missing scheduled proof")
         row=arm_record(folder,group,contract,u,prior)
+        if u["mode"]=="cold" and u["role"]!="native" and search_cases(spec) and scope.get("complete"):
+            wires[slot]=u.get("reuse") or wire_receipt(spec,scope,versions[slot],folder)
         require(row["measurement_id"] not in seen,"duplicate sample")
         seen.add(row["measurement_id"])
         rows.append(row)
@@ -565,6 +715,10 @@ def read_units(contract,group,job,part=None):
         for rank in range(8):
             log=single(group/"live",f"set.*/stream.*/rank-{rank}.log").read_text(errors="replace")
             require("GLM_RETIRED "+str(prior[rank]["session"])+" 0" in log,"missing final retirement")
+            if spec.get("rebuild"):
+                workspace_receipt(log,prior[rank]["session"],closed=True)
+                require(len(re.findall("GLM_RETIRED ",log))==len(re.findall("GLM_QUEUE ",log)),
+                        "unretired session")
     return scope,units,rows,versions
 
 
@@ -574,7 +728,7 @@ def check_segment(part,group,job):
     require([[x["slot"],x["mode"],x["role"]=="native"] for x in units]==part["steps"],
             "incomplete or reordered measurement")
     for unit,row in zip(units,rows,strict=True):
-        if unit["mode"]=="resident" and unit["precision"]:
+        if unit["precision"] and unit["role"]!="native" and (unit["mode"]=="resident" or search_cases(spec) or spec.get("quick_gate")):
             remember_precision(spec,scope,versions[unit["slot"]],row)
     return dict(rows=rows,environment=scope,group=str(group),verified=True)
 
@@ -639,9 +793,8 @@ def check_batch(contract,group,job):
 
 
 def remember_precision(contract,scope,version,row):
-    key=digest([scope,version["pins"],version["binding"]])
-    arm=Path(row["arm"])
-    proof=dict(key=key,arm=str(arm),ids=ws.sha(arm/"c1.json"),audit=ws.sha(arm/"stream-audit.json"))
+    proof=wire_receipt(contract,scope,version,Path(row["arm"]))
+    key=proof["key"]
     path=Path(contract["out"])/"precision"/(key+".json")
     if not path.exists() or precision_ref(contract,scope,version) is None:atomic(path,proof)
 
@@ -664,7 +817,7 @@ def record_anchor(contract,group,job):
 
 
 def save_anchor(contract,scope,result,record,rid):
-    folder=Path(contract["out"])/"anchors"/digest(scope)
+    folder=Path(contract["out"])/"anchors"/digest([scope,search_cases(contract)])
     for role,data in [("incumbent","a"),("candidate","b")]:
         row=next(x for x in result["rows"] if x["role"]==role)
         entry=dict(record,reference=row["fingerprint"],a_ttft=result["verdict"][data]["ttft_ms"])

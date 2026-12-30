@@ -10,12 +10,25 @@ from hybridrsi.store import get
 from . import admission
 
 
-def estimate(c, steps):
+def estimate(c, steps, *, fast=False, required=None, search=False):
     """Bound each independent reservation, including any repeated model load."""
     rates=c.state.get("search",{}).get("rates",{})
     def cost(key,default):
         values=sorted(rates.get(key,[]))
         return max(default,values[ceil(.8*len(values))-1]) if values else default
+    if fast or search:
+        required=required or {}
+        hot=any(m=="resident" for _,m,_ in steps)
+        native=sum(n for _,_,n in steps)
+        slots=[slot for slot,_,n in steps if not n]
+        launches=int(bool(slots)) if hot else len(slots)
+        precision=sum(str(k) not in required for k in set(slots))
+        requests=(5 if fast else 17)*len(slots)+16*precision
+        if hot:requests+=2*len(slots)
+        seconds=launches*cost("startup",285)+len(slots)*cost("client",58)
+        seconds+=cost("request",23)*requests+native*cost("native",920)+cost("cleanup",100)
+        if hot:seconds+=cost("switch",35)*len(slots)
+        return ceil(seconds/60)
     cold=sum(cost("native",920) if n else cost("cold_arm",1010)
              for _,mode,n in steps if mode=="cold")
     hot=[i for i,mode,_ in steps if mode=="resident"]
@@ -34,12 +47,25 @@ class Measurements:
         self.jobs=[]
         self.last=None
 
-    def part(self,name,steps,*,candidate=1,final=False):
+    def part(self,name,steps,*,candidate=1,final=False,screen=False):
         from .search import immutable,place
         c,spec=self.c,self.spec
+        if screen:
+            from benchmarks.glm54.full.official import SCREEN
+            spec=adaptive.freeze(dict(adaptive.verify(spec),screen=list(SCREEN)))
+        path=self.folder/(name+".input.json")
+        original=get(path)
         part=dict(name=name,candidate=candidate,contract=spec,steps=steps,final=final,
                   environment=digest(self.series.environment) if self.series.environment else None)
-        immutable(self.folder/(name+".input.json"),part)
+        quick=spec.get("quick_gate")
+        if quick and not final and not any(x[2] for x in steps):
+            if original:
+                part["required_proofs"]=original["required_proofs"]
+            elif self.series.environment:
+                part["required_proofs"]=c.bridge.workspace(action="wire_references",contract=spec,
+                    environment=self.series.environment,slots=sorted(set(x[0] for x in steps)))
+            else:part["required_proofs"]={}
+        immutable(path,part)
         file=c.prefix+"/contracts/"+digest(part)+".json"
         argv=["bash",c.root+"/tools/glm54_rsi/adaptive.sh",c.config["deployment"],
               file,place(c.bridge,file,part)]
@@ -50,7 +76,8 @@ class Measurements:
             self.last=dict(part=part,group=group,job=job)
             self.jobs.append(job)
             return c.bridge.workspace(action="segment_report",**self.last)
-        result=self.series.run(name,estimate(c,steps),argv,keep=self.keep,started=started,replay=replay)
+        minutes=estimate(c,steps,fast=screen,required=part.get("required_proofs"),search=bool(quick))
+        result=self.series.run(name,minutes,argv,keep=self.keep,started=started,replay=replay)
         require([r["role"] for r in result["rows"]]==[
             "native" if n else "candidate" if i else "incumbent" for i,_,n in steps],
             "incorrect measurement order")
@@ -102,6 +129,17 @@ def run_batch(c,spec,folder,label):
     for index,_ in enumerate(spec["candidates"],1):
         rows=[]
         proofs=[]
+        summary=None
+        if spec.get("quick_gate"):
+            small=run.part(f"c{index}-screen",[[0,mode,False],[index,mode,False]],candidate=index,screen=True)
+            guard=spec["quick_gate"]["reject_bp"]
+            initial_result=adaptive.screen(small,spec["policy"],guard)
+            summary=dict(rows=small,verdict=initial_result,receipt=run.series.groups[-1])
+            immutable(run.folder/f"screen-{index}.json",summary)
+            if initial_result["action"]=="rejected":
+                items.append(dict(slot=index,rows=small,verdict=initial_result,
+                                  scope=digest(run.series.environment),anchor=None,quick=summary))
+                continue
         for number,order in enumerate(["ABBA"] if pilot else spec["policy"]["orders"],1):
             steps=[[0 if member=="A" else index,mode,False] for member in order]
             rows.extend(run.part(f"c{index}-p{number}",steps,candidate=index))
@@ -120,6 +158,8 @@ def run_batch(c,spec,folder,label):
             passed=admission.ttft_pass(verdict["b"],anchor["native"])
             verdict.update(action="commission" if pilot else "provisional" if passed else "ttft_rejected")
         item=dict(slot=index,rows=rows,verdict=verdict,scope=digest(run.series.environment),anchor=anchor)
+        if not pilot:item["parts"]=proofs
+        if summary:item["quick"]=summary
         items.append(item)
         if anchor:
             if run.last["part"]["name"]=="native":
@@ -137,6 +177,7 @@ def review(c,label,arms,keep,folder):
     a,b=arms[0][1],arms[1][1]
     item=dict(b,source=b["pins"]["."])
     spec=adaptive.verify(contract(c,[item],"cold"))
+    spec.pop("quick_gate",None)
     spec=adaptive.freeze(dict(spec,current=a))
     run=Measurements(c,spec,folder,label,keep)
     rows=[]

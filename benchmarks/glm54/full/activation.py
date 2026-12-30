@@ -6,6 +6,7 @@ import shutil
 from hybridinfer.core.resident import ArmCursor
 from hybridinfer.backends.vllm_ascend.glm54.hot import HotEngine, Variant, fingerprint
 from service_identity import capture
+from graph_recipes import Recipes,cache_identity
 
 
 def dump(path, data):
@@ -22,6 +23,12 @@ class Activations:
         self.ref=json.loads((root/"reference.json").read_bytes())
         self.cursor=ArmCursor()
         self.engine=HotEngine(worker,worker.channel)
+        self.engine.recovery_target=Variant(**self.spec["variants"][0]["variant"])
+        self.recipes=None
+        self.cache=cache_identity(worker)
+        if self.spec.get("rebuild"):
+            self.recipes=Recipes(self.spec,root/"source")
+            self.engine.bind_builder=self.recipes.bind
         self.selected=None
         self.weights=audit.path
         self.rank=worker.rank
@@ -58,17 +65,23 @@ class Activations:
                                output_sha=fingerprint(result["token_ids"])))
             return dict(index=index),ok
         previous=mgr.epoch
+        if cache_identity(w)!=self.cache:raise RuntimeError("KV identity changed before activation")
+        def probe():
+            first,ok=exercise()
+            if previous and (slot==0 or getattr(mgr,"recovering",False)):
+                _,second=exercise(8)
+                ok=ok and second
+            return first,ok
         if self.selected!=slot:
             if previous:
                 self.weights_at(folder/"checks")
-            if not mgr.apply(previous,variant,exercise):
+            if not mgr.apply(previous,variant,probe):
                 if any(not row["ok"] for row in trials):
                     raise ValueError("GLM54_PRECISION_REJECT activation")
                 raise RuntimeError("activation failed; isolate before fallback")
-            if previous and slot==0:
-                _,ok=exercise(8)
-                if not mgr.agree(("rollback",ok)) or not ok:
-                    raise ValueError("GLM54_PRECISION_REJECT rollback")
+        if cache_identity(w)!=self.cache:raise RuntimeError("KV storage changed on build")
+        actual=self.recipes.verify() if self.recipes else ""
+        if actual!=variant.builder:raise RuntimeError("recipe did not activate")
         if mgr.active!=variant:
             raise RuntimeError("wrong active plan")
         torch.npu.synchronize()
@@ -83,7 +96,9 @@ class Activations:
         row.update(rank=self.rank,slot=slot,variant=entry["variant"],version=entry["version"],
                    contract_id=self.spec["contract_id"],pid=os.getpid(),ticket=receipt["ticket"],
                    resident=mgr.load_id,checks=trials,selected=w.assemble_target.__name__,
-                   transaction=receipt["transaction"],device_obj=receipt["device_obj"])
+                   transaction=receipt["transaction"],device_obj=receipt["device_obj"],
+                   builder=actual,kv=self.cache,compiled=receipt["compiled"],build_s=receipt["build_s"],
+                   graph_digest=receipt["graph_digest"],mk_revision=entry.get("mk_revision"))
         if not mgr.agree(("ack",seq,slot,mgr.epoch,row["ticket"],row["selected"])):
             raise RuntimeError("missing arm activation ACK")
         dump(folder/f"activation-{self.rank}.json",row)
@@ -95,6 +110,7 @@ class Activations:
         if not self.active:
             raise RuntimeError("no active arm")
         self.engine.check_idle()
+        if cache_identity(self.owner)!=self.cache:raise RuntimeError("KV identity changed after requests")
         row=dict(serial=self.cursor.serial,replays=self.cursor.replay,epoch=self.engine.epoch,
                  arm=self.cursor.arm,session=self.cursor.session,rank=self.rank)
         dump(self.active/f"sealed-{self.rank}.json",row)

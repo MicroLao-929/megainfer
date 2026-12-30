@@ -60,6 +60,10 @@ for service in stream_rank.py stream_server.py stream.py; do
 done
 cp -r "$MEGA_KERNEL_DIR/python/"{blockrt,megakernel} "$run/source/"
 cd "$run"
+if [[ -n "${GLM_RESIDENT_SPEC:-}" ]];then
+    "$PY" -B source/graph_recipes.py "$GLM_RESIDENT_SPEC" "$run/source"
+    export PYTHONPYCACHEPREFIX="$run/empty-pycache" PYTHONDONTWRITEBYTECODE=1
+fi
 for d in "$project" "$project/3rdparty/HybridInfer" "$MEGA_KERNEL_DIR" "$env_dir/vllm" "$env_dir/vllm-ascend"; do git -C "$d" rev-parse HEAD; done >versions
 find source -name '*.py' -print0 |sort -z|xargs -0 sha256sum >sha256.txt
 sha256sum inputs.json >>sha256.txt
@@ -103,9 +107,23 @@ run_target() {
         if [[ "$kind" == stream_probe ]];then
             "$PY" -B source/stream_check.py "$base" "$run" "$data"
         else
-            "$PY" -B source/verify.py "$base" "$run/inputs.json" "$run/c1.json" --check-text "$run/glm.jsonl"
-            "$PY" -B source/audit_stream.py "$run" "$reference" --wire-only
-            bash "$here/official.sh" "$base" "$run"
+            audit_args=()
+            count=${GLM_RSI_SEARCH_COUNT:-16}
+            source_arm=${GLM_RSI_WIRE_SOURCE:--}
+            if [[ "$count" == 4 ]];then
+                audit_args=(--screen "$source_arm")
+            elif [[ "$count" == 16 && "$source_arm" != "-" ]];then
+                audit_args=(--reuse "$source_arm")
+            elif [[ "$count" != 16 ]];then
+                exit 2
+            fi
+            if [[ "$source_arm" == "-" ]];then
+                "$PY" -B source/verify.py "$base" "$run/inputs.json" "$run/c1.json" --check-text "$run/glm.jsonl"
+                "$PY" -B source/audit_stream.py "$run" "$reference" --wire-only
+            else
+                "$PY" -B source/audit_stream.py "$source_arm" "$reference" --wire-only
+            fi
+            bash "$here/official.sh" "$base" "$run" "$count"
         fi
         curl --noproxy '*' -fsS -X POST -d '{}' "$base/shutdown"
         wait "$pid"
@@ -116,7 +134,7 @@ run_target() {
             return
         fi
         date -Is >complete
-        "$PY" -B source/audit_stream.py "$run" "$reference"
+        "$PY" -B source/audit_stream.py "$run" "$reference" "${audit_args[@]}"
         date -Is >audited
         return
     fi

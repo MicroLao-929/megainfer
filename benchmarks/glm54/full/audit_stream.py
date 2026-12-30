@@ -6,7 +6,7 @@ if not (Path(__file__).parent/"compare.py").is_file():
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from compare import digest, validate_rounds
 from workload import check_reference
-from official import read_report
+from official import read_report, FULL, SCREEN
 from service_identity import audit_identity
 from audit_target import check_graph
 
@@ -41,29 +41,32 @@ def check_wire(folder,baseline):
     return inputs,ref,transport
 
 
-def verify(folder,baseline,*,resident=False,precision=True):
+def verify(folder,baseline,*,resident=False,precision=True,cases=FULL,wire_source=None):
+    cases=tuple(cases)
     require((folder/'complete').exists(), 'unfinished launch')
     if precision:
         inputs,ref,transport=check_wire(folder,baseline)
     else:
-        require(resident,"cold arm cannot skip independent precision")
+        require(resident or wire_source is not None,"missing independent precision")
+        if wire_source is not None:
+            check_wire(Path(wire_source),baseline)
         check_reference(baseline)
         inputs,ref,transport=read(folder/"inputs.json"),read(baseline/"c1.json"),None
         require(inputs==read(baseline/"inputs.json"),"replay input drift")
-    report=read_report(folder)
+    report=read_report(folder,cases) if cases!=FULL else read_report(folder)
+    required=(16 if precision else 0)+1+len(cases)
     leader=None
     evidence=[]
     for rank in range(8):
         info=read(folder/f'target-{rank}.json')
         from audit_semantics import fusion_receipt
-        rules,proof=fusion_receipt(folder,rank,info)
+        rules,proof=fusion_receipt(folder,rank,info,expected=required)
         check_graph(info,106,folder,rules=rules,evidence=proof)
         identity=audit_identity(folder,rank,info)
         records=[json.loads(l) for l in (folder/f'stream-{rank}.jsonl').read_text().splitlines()]
-        required=33 if precision else 17
-        require((len(records)==required if resident else len(records)>=required) and
+        require((len(records)==required if resident or cases==SCREEN else len(records)>=required) and
                 (not precision or [r['index'] for r in records[:16]]==list(range(16)))
-                and [r['index'] for r in records[-16:]]==list(range(16)), 'missing official requests or warmup')
+                and [r['index'] for r in records[-len(cases):]]==list(cases), 'missing official requests or warmup')
         d=folder/f'weight-audit-{rank}'
         views={(a,b) for a,b,*_ in read(d/'bindings.json').values()}
         actual={(a,b) for task in read(d/'prefill.json')['tasks'] for _,a,b in task[4]}
@@ -102,8 +105,8 @@ def verify(folder,baseline,*,resident=False,precision=True):
         else:
             leader=trace
         evidence.append(dict(rank=rank,replays=n,weight_views=len(views),nodes=info['nodes'],session=identity["session"],pid=identity["pid"]))
-    return dict(exact_requests=16,exact_tokens=16384,acceptance=True,ranks=evidence,
-                counted_rounds=sum(map(len,leader[-16:])),performance=report)
+    return dict(exact_requests=len(cases),exact_tokens=len(cases)*1024,acceptance=True,ranks=evidence,
+                counted_rounds=sum(map(len,leader[-len(cases):])),performance=report)
 
 
 if __name__=='__main__':
@@ -112,6 +115,9 @@ if __name__=='__main__':
         check_wire(run,Path(sys.argv[2]))
         print("GLM54_WIRE_PARITY",16384)
         sys.exit(0)
-    out=verify(run,Path(sys.argv[2]))
+    if sys.argv[3:] and (len(sys.argv)!=5 or sys.argv[3] not in ("--screen","--reuse")):raise ValueError("bad audit arguments")
+    source=sys.argv[4] if len(sys.argv)==5 and sys.argv[4]!="-" else None
+    out=verify(run,Path(sys.argv[2]),cases=SCREEN if sys.argv[3:4]==["--screen"] else FULL,
+               precision=source is None,wire_source=source)
     (run/'stream-audit.json').write_text(json.dumps(out,indent=2))
     print('AUDITED_STREAM',out['exact_tokens'],out['counted_rounds'])

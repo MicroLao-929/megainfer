@@ -219,7 +219,7 @@ def routed_edges(edges,spans):
     return sites
 
 
-def fusion_receipt(folder,rank,info):
+def fusion_receipt(folder,rank,info,*,expected=33):
     """Screen using observed replay and identity. Qualification separately requires an AICore trace."""
     if not info["ops"].get(FUSED):
         return None,None
@@ -235,7 +235,7 @@ def fusion_receipt(folder,rank,info):
     sessions=re.findall(r"GLM_QUEUE (\d+) (?:base|stagger) [0-9a-f]+ \d+",trace)
     rounds=[json.loads(line) for line in (folder/f"stream-{rank}.jsonl").read_text().splitlines()]
     if (len(set(hits))!=1 or int(hits[0][1])<=0 or sessions!=[str(binding["session"])]
-            or len(rounds)<33 or any(not x["submissions"] for x in rounds)):
+            or len(rounds)<expected or any(not x["submissions"] for x in rounds)):
         raise ValueError("unconfirmed fusion replay")
     # Numerical, replay-ordinal, byte-identity and queue checks are mandatory in the enclosing audit.
     rule=dict(sha=sha,producer="routed+router+shared",consumer="layer-output",slots=FUSION_SLOTS,

@@ -133,7 +133,7 @@ class Pool(Dispatch):
         from urllib.parse import urlencode
         self.preflight()
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        args=dict(arch="A5",project=self.project,task_key=self.prefix+label,expected_minutes=minutes)
+        args=dict(arch="A5",project=self.project,task_key=self.prefix+label,expected_minutes=minutes,retry_on_conflict=1)
         if only:args["only"]=only
         def query(path):
             with opener.open("http://127.0.0.1:18868/api/"+path,timeout=8) as r:

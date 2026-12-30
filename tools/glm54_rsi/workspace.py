@@ -57,7 +57,9 @@ def schedule(root):
 
 
 def api_profile(root):
-    files=("benchmarks/glm54/full/activation.py","benchmarks/glm54/full/rank_channel.py",
+    files=("benchmarks/glm54/full/activation.py","benchmarks/glm54/full/graph_recipes.py",
+           "3rdparty/HybridInfer/hybridinfer/backends/vllm_ascend/glm54/hot.py",
+           "3rdparty/HybridInfer/hybridinfer/backends/vllm_ascend/glm54/kv.py","benchmarks/glm54/full/rank_channel.py",
            "benchmarks/glm54/full/weight_audit.py","benchmarks/glm54/probe.py",
            "tools/glm54_rsi/adaptive.sh","tools/glm54_rsi/batch.py","adapters/glm54/admission.py",
            "3rdparty/HybridRSI/hybridrsi/evaluation/adaptive.py",
@@ -197,7 +199,7 @@ def commit_at(root):
     return git(root,"rev-parse","HEAD")
 
 
-def pair_report(group,gold,roles,fingerprints):
+def pair_report(group,gold,roles,fingerprints,*,cases=None,wire_source=None):
     require((group/"complete").is_file(),"missing set completion")
     ordered=(group/"order").read_text().splitlines()
     paths=sorted([x for x in group.iterdir() if x.is_dir() and (x/"complete").exists()],
@@ -222,7 +224,7 @@ def pair_report(group,gold,roles,fingerprints):
             require(versions[0]==fp,"wrong measured source")
             subprocess.run(["sha256sum","--quiet","-c","sha256.txt"],cwd=path,check=True)
             subprocess.run(["sha256sum","--quiet","-c","artifacts.sha256"],cwd=path,check=True)
-        record=evidence(path,gold,role,fp,host,":".join(lease))
+        record=evidence(path,gold,role,fp,host,":".join(lease),cases=cases,wire_source=wire_source)
         if role!="native" and (group/"settings").exists():
             from benchmarks.glm54.full.audit_semantics import verify_schedule, validate_load
             plan=entry.split()[4]
@@ -331,6 +333,12 @@ def main(payload):
     if action=="segment_report":
         from batch import check_segment
         return check_segment(payload["part"],Path(payload["group"]),payload["job"])
+    if action=="wire_references":
+        from batch import precision_ref
+        spec=payload["contract"]
+        versions=[spec["current"],*spec["candidates"]]
+        return {str(i):digest(proof) for i in payload["slots"]
+                if (proof:=precision_ref(spec,payload["environment"],versions[i]))}
     if action=="cached_native":
         from batch import native_cache
         return native_cache(payload["contract"],payload["environment"],payload["baseline"]) or {}
@@ -363,7 +371,9 @@ def main(payload):
         from adapters.glm54.admission import descriptor
         choice=dest/"models/glm54/assembly.json"
         v=descriptor(choice.read_bytes() if choice.is_file() else None,schedule(dest))
-        return dict(plan=v["queue"],variant=v,manifest=sha(bins/"manifest.sha256"),policy=digest(api_profile(dest)))
+        from benchmarks.glm54.full.graph_recipes import recipe_id
+        recipe=recipe_id(dest)
+        return dict(plan=v["queue"],variant=v,recipe=recipe,manifest=sha(bins/"manifest.sha256"),policy=digest(api_profile(dest)))
     if action=="qualification":
         dest=where(payload)
         require(revisions(dest)==payload["pins"],"candidate pins changed")
@@ -423,9 +433,16 @@ def main(payload):
         if items:
             require(all(x.resolve().is_relative_to(folder.resolve()) for x in samples),"external sample")
         item=samples[0]
-        data=[json.loads(l) for l in (item/"stream-0.jsonl").read_text().splitlines()][-16:]
+        indices=payload.get("cases") or list(range(16))
+        from benchmarks.glm54.full.official import SCREEN, FULL
+        require(tuple(indices) in (FULL,SCREEN),"unsupported summary size")
+        count=len(indices)
+        half=count//2
+        data=[json.loads(l) for l in (item/"stream-0.jsonl").read_text().splitlines()][-count:]
+        require([x["index"] for x in data]==indices,"summary input order")
         if len(samples)>1:
-            traces=[[json.loads(l) for l in (x/"stream-0.jsonl").read_text().splitlines()][-16:] for x in samples]
+            traces=[[json.loads(l) for l in (x/"stream-0.jsonl").read_text().splitlines()][-count:] for x in samples]
+            require(all([r["index"] for r in arm]==indices for arm in traces),"mixed samples")
             for i,row in enumerate(data):
                 require(all(z[i]["rounds"]==row["rounds"] for z in traces),"candidate trace mismatch")
                 row["decode_ms"]=sum(z[i]["decode_ms"] for z in traces)/len(samples)
@@ -433,13 +450,13 @@ def main(payload):
                                     for j,(n,_) in enumerate(row["submissions"])]
         return dict(requests=len(data),rounds=sum(len(r["rounds"]) for r in data),
                     stage_by_input={str(size):dict(
-                        worker_ms=sum(x["decode_ms"] for x in data[offset:offset+8])/(8*1023),
-                        target_ms=sum(t for x in data[offset:offset+8] for _,t in x["submissions"])/(8*1023),
-                        non_target_ms=sum(x["decode_ms"]-sum(t for _,t in x["submissions"]) for x in data[offset:offset+8])/(8*1023),
-                        mean_commit=8*1023/sum(len(x["rounds"]) for x in data[offset:offset+8]))
-                        for size,offset in ((512,0),(2048,8))},
-                    replay_ms_per_token=sum(t for r in data for _,t in r["submissions"])/16368,
-                    worker_tpot_ms=sum(r["decode_ms"] for r in data)/16368,
+                        worker_ms=sum(x["decode_ms"] for x in data[offset:offset+half])/(half*1023),
+                        target_ms=sum(t for x in data[offset:offset+half] for _,t in x["submissions"])/(half*1023),
+                        non_target_ms=sum(x["decode_ms"]-sum(t for _,t in x["submissions"]) for x in data[offset:offset+half])/(half*1023),
+                        mean_commit=half*1023/sum(len(x["rounds"]) for x in data[offset:offset+half]))
+                        for size,offset in ((512,0),(2048,half))},
+                    replay_ms_per_token=sum(t for r in data for _,t in r["submissions"])/(count*1023),
+                    worker_tpot_ms=sum(r["decode_ms"] for r in data)/(count*1023),
                     accepted=sum(e[2] for r in data for e in r["rounds"]),
                     output_identity=read(item/"stream-audit.json")["exact_tokens"])
     if action=="hot_folder":
