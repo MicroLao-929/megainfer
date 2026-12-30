@@ -11,13 +11,15 @@ sys.path[:0]=[str(ROOT),str(ROOT/"3rdparty/HybridRSI"),str(Path(__file__).resolv
 from adapters.glm54.campaign import Campaign, rejected_trial
 from hybridrsi.controller.lifecycle import Lifecycle, PENDING
 from hybridrsi.store import get, exclusive, Blocked
+from hybridrsi.controller.watchdog import supervise
+from hybridrsi.controller.runtime import notify
 
 
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("home",type=Path)
     p.add_argument("action",choices=("status","freeze","run","resume","pause","interrupt","stop",
-                                     "preflight","bootstrap","consume"))
+                                     "preflight","bootstrap","consume","watch","_worker"))
     p.add_argument("--boot",type=Path)
     args=p.parse_args()
     c=Campaign(args.home)
@@ -33,17 +35,23 @@ def main():
         with exclusive(c.home/"control.lock"):
             c.freeze(**get(args.boot))
         return
-    if args.action in ("stop","pause","interrupt","resume","consume"):
+    if args.action in ("stop","pause","interrupt","resume","consume","run","watch","_worker"):
         life=Lifecycle(c.home,c.config["campaign"],
                        initial="paused" if c.state["stage"]=="paused" else "running")
         row=life.status()
-        if args.action!="consume":
+        if args.action in ("stop","pause","interrupt","resume"):
             receipt=life.request(args.action,command_id=uuid.uuid4().hex,
                                  revision=row["revision"],generation=row["generation"])
             print(json.dumps(receipt))
             row=life.status()
-        if row["stage"]=="resuming":
-            c.execute("resume")
+        notify(life)
+        if args.action in ("run","resume","watch") or (args.action=="consume" and row["stage"]=="resuming"):
+            # Only this process manages workers. It never allocates or cancels devices.
+            cmd=[sys.executable,"-B","-u",str(Path(__file__).resolve()),str(c.home),"_worker"]
+            raise SystemExit(supervise(life,cmd,c.config))
+        if args.action=="_worker" and row["stage"] in ("running","resuming"):
+            c.supervised=True
+            c.execute("resume" if row["stage"]=="resuming" else "recover")
         elif row["stage"] in PENDING:
             c.pool.lifecycle=life
             try:

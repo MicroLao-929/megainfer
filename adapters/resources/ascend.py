@@ -20,6 +20,7 @@ RESERVE_SECONDS=180
 import hashlib
 import urllib.request
 from hybridrsi.scheduler.dispatch import Dispatch
+from hybridrsi.controller.runtime import Runtime, budget_due, seconds
 from hybridrsi.store import Blocked, Exhausted, atomic, event, exclusive, get
 from hybridrsi.scheduler.ledger import charge
 
@@ -28,6 +29,8 @@ class Pool(Dispatch):
     def __init__(self,home,cfg):
         self.home=Path(home)
         self.cfg=cfg
+        self.runtime=Runtime(self.home)
+        self.checkpoint_period=seconds(cfg,"budget_checkpoint_interval",60)
         self.client=Path(cfg["pool"])
         self.deployment=self.client.resolve().parents[1]
         self.state=Path(cfg.get("pool_state") or os.environ.get("NPU_POOL_STATE_DIR") or self.deployment/".npu-pool").resolve()
@@ -63,7 +66,7 @@ class Pool(Dispatch):
         now=time.time()
         used=charge(rows,now)
         finished=charge([r for r in rows if r["ended_at"] is not None],now)
-        old=get(self.home/'budget.json',{})
+        old=self.runtime.load('budget',{})
         if finished+0.01<old.get("finished_seconds",0):
             raise Blocked("ledger regressed")
         ids={j["id"] for j in jobs}
@@ -74,7 +77,13 @@ class Pool(Dispatch):
                 if json.loads(line)['id'] not in ids:raise Blocked("unreconciled manual lease")
         b=dict(updated_at=now,budget=self.limit,used_seconds=used,remaining=self.limit-used,
                finished_seconds=finished,attempts=rows,jobs=jobs)
-        if persist:atomic(self.home/'budget.json',b)
+        b["jobs"].sort(key=lambda j:j["id"])
+        b["attempts"].sort(key=lambda a:(a["reservation_id"],a["attempt"]))
+        if persist:
+            if budget_due(old,b,self.checkpoint_period):
+                self.runtime.commit(budget=b)
+            else:
+                self.runtime.flush("budget")
         return b
 
     def preflight(self):

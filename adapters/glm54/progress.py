@@ -12,8 +12,15 @@ class ProgressReader:
         self.c=campaign
         self.lock=threading.Lock()
         self.offsets={}
+        self.measuring=None
+
+    def active(self,job):
+        return self.measuring==(job["id"],int(job["attempts"]))
 
     def poll(self,job,ledger):
+        if not self.c.config.get("observe_progress") or not re.search(
+                r"-(screen|confirm|final|pair|restore-pair|calibration)(?:-|$)",job.get("task_key","")):
+            return
         if job["status"] not in {"running","done"} or not self.lock.acquire(False):
             return
         threading.Thread(target=self._poll,args=(job,ledger),daemon=True).start()
@@ -47,6 +54,8 @@ class ProgressReader:
                     raise ValueError("foreign measurement")
                 progress["at"]=iso(progress["observed"])
                 report(c.lifecycle.journal,c.config["campaign"],scope,progress)
+                if progress["phase"] in {"precision","measure"}:
+                    self.measuring=None if (progress["phase"]=="measure" and progress["slot"]==progress["total"]) else (rid,attempt)
                 offset+=len(line)
                 self.offsets[rid,attempt]=offset
         except Exception:

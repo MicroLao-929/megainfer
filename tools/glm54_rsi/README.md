@@ -46,3 +46,7 @@ policy. A strategy update must be measured separately from engine changes.
 7. 单次筛选只决定是否进入资格验证。正式确认使用同机同租约的原生锚点、三对 A/A 和三对交错的 A/B。单并发、TP8 EP8 DP1、MTP7、16 条固定请求各 1,024 个 ID、单静态 Session、无额外 HBM 权重副本均为硬约束。终验对照原生独立复测三对，要求 TPOT 比值不超过 0.50 且 TTFT 比值不超过 1.10。
 
 独立验证机时与正式搜索分账。机池确认的失败、取消、冲突尝试按实际占用入账，排队不计入。不同尝试的半组测量不能拼接。使用本机看板或离线报告核查资格、基线、候选变化和实际判决。机器清单、登录信息、原始轨迹和运行目录保留在部署环境。
+
+## 控制器与看护进程
+
+在可信开发副本执行 `python tools/glm54_rsi/controller.py HOME resume` 恢复已暂停的活动。命令行和看板复用同一单写锁。若本机看护进程意外退出，可用 `python tools/glm54_rsi/controller.py HOME watch` 重新连接尚在运行的活动。该入口不会越过用户暂停或终止状态。读取机时请用 `status`，历史预算文件可能滞后。active reservation、lease 和 attempt 必须与原始机池记录一致，出现不一致应保留原始证据。

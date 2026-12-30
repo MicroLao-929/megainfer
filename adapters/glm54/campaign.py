@@ -76,7 +76,8 @@ class Campaign(CampaignLoop):
         self.bridge=Bridge(self.config)
         self.stage_file=self.home/'state.json'
         self.log=self.home/'history.jsonl'
-        self.state=get(self.stage_file,dict(stage="preflight",round=0,rejections=0,seen=[]))
+        self.runtime=self.pool.runtime
+        self.state=self.runtime.load("state",dict(stage="preflight",round=0,rejections=0,seen=[]))
         self.root=self.config["checkout"]
         self.prefix=self.config["run"]
         self.c0=self.prefix+"/checkpoints/C0"
@@ -420,7 +421,7 @@ class Campaign(CampaignLoop):
             raise Blocked("changed incumbent")
 
     def prepare_run(self,action):
-        if action!="resume" and self.state.get("continuation_digest"):
+        if action not in ("resume","recover") and self.state.get("continuation_digest"):
             self.validate_runtime()
         if not self.state.get("c0") and action in ("bootstrap","resume") and (self.home/"boot.json").exists():
             self.bootstrap(**get(self.home/"boot.json"))
