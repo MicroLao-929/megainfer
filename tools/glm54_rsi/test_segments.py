@@ -174,3 +174,42 @@ class Segments(unittest.TestCase):
                 self.assertIn("expected_minutes=36",url)
                 self.assertIn("only=host",url)
                 self.assertIn("project=test",url)
+
+
+    def test_pilot_local_cursor_starts_after_two_cold_controls(self):
+        cfg=freeze(dict(adaptive.verify(self.doc),commission=True,mode="resident"))
+        calls=[]
+        class Service:
+            def __init__(self,doc,group):
+                self.root=group/"live"/"set.1"/"stream.1"
+            def measure(self,local,slot,precision,*,progress_sequence):
+                calls.append((local,progress_sequence,slot,precision))
+                path=self.root/f"arm-{local:02d}"
+                path.mkdir(parents=True)
+                return path
+            def close(self):pass
+        def cold(cmd,**kw):
+            output="native-tp8.1" if cmd[7]=="native" else "stream.1"
+            (Path(cmd[4])/"set.1"/output).mkdir(parents=True)
+        def record(folder,group,doc,unit,prior):
+            i=unit["sequence"]
+            return dict(arm_id=str(i),measurement_id=str(folder),role=unit["role"],tpot_ms=20,
+                        host="host",lease="run:1",dataset="ds",mode=unit["mode"],verified=True,
+                        plan="base",contract_id=cfg["contract_id"],fingerprint=str(unit["slot"]),
+                        queues=[],build={"manifest":"m"},ttft_ms=10,timing_sha=str(i))
+        with patch.object(batch,"P",self.home/"megainfer"),patch.dict(os.environ,
+             NPU_POOL_HOST="host",NPU_POOL_RESERVATION_ID="run",NPU_POOL_ATTEMPT="1"), \
+             patch.object(batch,"paths",return_value=[cfg["current"],*cfg["candidates"]]), \
+             patch.object(batch,"machine",return_value=dict(host="host",complete=True,protocol=batch.PROTOCOL,dataset="ds")), \
+             patch.object(batch,"Resident",Service),patch.object(batch,"arm_record",side_effect=record), \
+             patch.object(batch.subprocess,"run",side_effect=cold):
+            batch.execute(cfg)
+            self.assertEqual(calls,[(1,3,0,True),(2,4,1,True),(3,5,1,False),(4,6,0,False)])
+            group=batch.single(Path(cfg["out"]),"set.*")
+            job=dict(id="run",attempts=1,status="done",last_exit_code=0,assigned_host="host")
+            self.assertTrue(batch.check_batch(cfg,group,job)["verified"])
+            units=get(group/"units.json")
+            units[2]["resident_sequence"]=3
+            atomic(group/"units.json",units)
+            with self.assertRaisesRegex(ValueError,"non-contiguous resident arm"):
+                batch.check_batch(cfg,group,job)

@@ -180,8 +180,9 @@ def arm_record(folder,gr,contract,unit,prior):
     if mode=="resident":
         require(role!="native","resident native")
         service=folder.parent
-        require(folder==single(gr/"live","set.*/stream.*")/f"arm-{seq:02d}","forged resident path")
-        row=hot_row(folder,service,unit,contract,prior,unit["precision"])
+        local=unit.get("resident_sequence",seq)
+        require(folder==single(gr/"live","set.*/stream.*")/f"arm-{local:02d}","forged resident path")
+        row=hot_row(folder,service,dict(unit,sequence=local),contract,prior,unit["precision"])
         row.update(host=host,lease=lease)
     else:
         group=single(gr/f"cold-{seq:02d}","set.*")
@@ -247,14 +248,14 @@ class Resident:
         with post(self.base,"/arm",dict(command=n,contract=self.spec["contract_id"])) as r:
             return json.load(r)
 
-    def measure(self,seq,slot,precision):
+    def measure(self,seq,slot,precision,*,progress_sequence=None):
         folder=self.root/f"arm-{seq:02d}"
         folder.mkdir()
         (folder/"checks").mkdir()
         for name in ("inputs.json","glm.jsonl","source","versions","manifest.sha256","sha256.txt","artifacts.sha256"):
             (folder/name).symlink_to(self.root/name)
         require(self.command(-2-4*seq-slot)["arm"]==seq,"missing begin")
-        env=launch_env(self.spec,seq)
+        env=launch_env(self.spec,progress_sequence or seq)
         env["PYTHONPATH"]=str(self.root/"source")+os.pathsep+env.get("PYTHONPATH","")
         if precision:
             subprocess.run([env["PY"],"-B",str(self.root/"source/verify.py"),self.base,
@@ -267,10 +268,14 @@ class Resident:
         return folder
 
     def close(self):
+        primary=sys.exc_info()[1]
         try:
             if self.process.poll() is None:
                 with post(self.base,"/shutdown",{}) as r:r.read()
             require(self.process.wait(timeout=120)==0,"unhealthy resident shutdown")
+        except Exception as exc:
+            if primary is None:raise
+            print("RESIDENT_CLEANUP_ERROR",repr(exc),file=sys.stderr,flush=True)
         finally:
             if self.process.poll() is None:
                 self.process.terminate()
@@ -408,7 +413,10 @@ def execute(spec):
         precision=mode=="cold" or (slot not in done and not proof)
         if mode=="resident":
             if resident is None:resident=Resident(spec,group)
-            folder=resident.measure(seq,slot,precision)
+            # The process-local cursor starts at one after any cold controls.
+            # The experiment progress stream still uses the global ordinal.
+            local=1+sum(u["mode"]=="resident" for u in units)
+            folder=resident.measure(local,slot,precision,progress_sequence=seq)
             done.add(slot)
         else:
             sub=group/f"cold-{seq:02d}"
@@ -417,6 +425,8 @@ def execute(spec):
             folder=single(sub,"set.*/native-tp8.*" if native else "set.*/stream.*")
         unit=dict(slot=slot,role=role,sequence=seq,path=str(folder),mode=mode,
                   precision=precision,reuse=proof,start_ns=start,end_ns=time.perf_counter_ns())
+        if mode=="resident" and local!=seq:
+            unit["resident_sequence"]=local
         row=arm_record(folder,group,spec,unit,prior)
         units.append(unit)
         atomic(group/"units.json",units)
@@ -527,6 +537,7 @@ def read_units(contract,group,job,part=None):
     warmed=set()
     rows=[]
     last=0
+    local=0
     for seq,u in enumerate(units,1):
         require(seq==u["sequence"] and last<u["start_ns"]<u["end_ns"],"overlapping measurement")
         last=u["end_ns"]
@@ -536,6 +547,8 @@ def read_units(contract,group,job,part=None):
         require(u["role"]==("native" if u["role"]=="native" and slot==0 else
                 "candidate" if slot else "incumbent"),"wrong role")
         if u["mode"]=="resident":
+            local+=1
+            require(u.get("resident_sequence",seq)==local,"non-contiguous resident arm")
             if u.get("reuse"):
                 require(not spec.get("commission") and slot not in warmed and not u["precision"] and
                     u["reuse"]==precision_ref(spec,scope,versions[slot]),"invalid precision reuse")
